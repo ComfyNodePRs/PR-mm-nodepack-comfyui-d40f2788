@@ -606,6 +606,26 @@ def run_playwright_tests(base_url):
                 mmSaveMinHeight: pvImgMinHeight,
             };
 
+            // MMPreviewSave: a size the user set by hand survives workflow runs
+            // (every run rebuilds the save buttons). setData is stubbed so no
+            // /view request for the fake entry is made; the button rebuild is
+            // what used to collapse the node to its minimum height.
+            const pvSizeBefore = [...pv.size];
+            const userH = pv.computeSize()[1] + 300;
+            pv.setSize([pv.size[0], userH]);
+            const origSetData = cmp.setData;
+            cmp.setData = () => {};
+            const runMsg = { a_images: [], b_images: [{ filename: 'x.png', subfolder: '', type: 'temp' }] };
+            pv.onExecuted(runMsg);
+            const pvRunH1 = pv.size[1];
+            pv.onExecuted(runMsg);
+            const pvRunH2 = pv.size[1];
+            cmp.setData = origSetData;
+            pv._rtRemoveButtons?.({ resize: false });
+            delete pv._rtRefreshButtons;
+            pv.setSize(pvSizeBefore);
+            const pvUserSize = { userH, run1: pvRunH1, run2: pvRunH2 };
+
             // MMPreviewSave source picker: hidden while auto is unambiguous, shown
             // when several loaders could be the source, when a #id is pinned, or
             // while the source socket is linked (then the string widget, not the combo).
@@ -757,7 +777,7 @@ def run_playwright_tests(base_url):
                 stateCropCustom, remembered, hasPreviewLeak,
                 ldWidgetCounts, ldDefaultVis, ldFolderVis, ldSingleVis,
                 ldDefaultState, ldFolderState, ldSingleState,
-                hWithImage, ldAfterMin, hAfterSwitch, hBackSingle, minFinal, previewDef, previewMinParity,
+                hWithImage, ldAfterMin, hAfterSwitch, hBackSingle, minFinal, previewDef, previewMinParity, pvUserSize,
                 srcInitial, srcLinked, srcMulti, srcPinned, srcIds,
                 saveDefault, saveOutput, saveCustom, saveCustomAutoSend,
                 migrated, migratedCustom, modern, targetLine,
@@ -837,6 +857,8 @@ def run_playwright_tests(base_url):
     assert report["previewDef"]["display_name"] == "Preview & Save MM", report["previewDef"]
     assert report["previewDef"]["hasEmbedWorkflow"] is False, "embed_workflow widget must be removed from MMPreviewSave"
     assert report["previewDef"]["initSize"] >= report["previewDef"]["initMin"], f"MMPreviewSave clipped on create: {report['previewDef']}"
+    us = report["pvUserSize"]
+    assert us["run1"] == us["userH"] and us["run2"] == us["userH"], f"MMPreviewSave lost the user's size on a run: {us}"
 
     # MMPreviewSave source picker: hidden while auto is unambiguous (one loader,
     # linked or not), shown when several loaders could be the source, and a

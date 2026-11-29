@@ -186,7 +186,10 @@ knowledge goes stale.
 - **`fitNodeSize`**: must return early for `!node`, and when `!node.graph`
   (calls during `nodeCreated`) queue ONE `requestAnimationFrame` retry guarded
   by `node._mmFitQueued` (latest `shrinkHeight` wins) so the resize happens
-  once the node is attached.
+  once the node is attached. A size the user set by hand must survive runs:
+  rebuilding runtime widgets (the save buttons on every `onExecuted`) never
+  resizes, and hiding rows shrinks only by the freed height
+  (`fitNodeSize(node, { shrinkBy })`), never back to the minimum.
 - **Loader sizing (`sizeLoaderNode` in `mm_nodepack.js`)**: the Load Image MM
   node must NEVER use `fitNodeSize({ shrinkHeight: true })` — it uses its own
   `sizeLoaderNode(forImage)` with the same `!node.graph` rAF retry (guards

@@ -163,29 +163,29 @@ export function setWidgetDim(widget, dimmed) {
 
 // ---------------------------------------------------------------------------
 // Node sizing: grow the node to fit its widgets (never shrink the width; with
-// shrinkHeight the height may also shrink back to the minimum).
+// shrinkHeight the height may also shrink back to the minimum; shrinkBy takes
+// off only the height of rows that were just hidden, so a size the user set
+// by hand survives).
 // ---------------------------------------------------------------------------
-export function fitNodeSize(node, { shrinkHeight = false } = {}) {
+export function fitNodeSize(node, { shrinkHeight = false, shrinkBy = 0 } = {}) {
   if (!node) return;
   // Widget layout needs the owning graph. During nodeCreated the node is not
-  // attached yet: queue one deferred retry (latest shrinkHeight wins).
+  // attached yet: queue one deferred retry (latest options win).
   if (!node.graph) {
-    if (node._mmFitQueued) {
-      node._mmFitShrink = shrinkHeight;
-      return;
-    }
-    node._mmFitQueued = true;
     node._mmFitShrink = shrinkHeight;
+    node._mmFitShrinkBy = shrinkBy;
+    if (node._mmFitQueued) return;
+    node._mmFitQueued = true;
     requestAnimationFrame(() => {
       node._mmFitQueued = false;
-      if (node.graph) fitNodeSize(node, { shrinkHeight: node._mmFitShrink });
+      if (node.graph) fitNodeSize(node, { shrinkHeight: node._mmFitShrink, shrinkBy: node._mmFitShrinkBy });
     });
     return;
   }
   const min = node.computeSize?.();
   if (!min || !node.size) return;
   const w = Math.max(node.size[0], min[0]);
-  const h = shrinkHeight ? min[1] : Math.max(node.size[1], min[1]);
+  const h = shrinkHeight ? min[1] : Math.max(node.size[1] - Math.max(0, shrinkBy || 0), min[1]);
   node.setSize?.([w, h]);
   node.arrange?.();
   node.setDirtyCanvas?.(true, true);

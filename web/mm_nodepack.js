@@ -17,6 +17,8 @@ const LOADER = "MMLoadImage";
 
 // runtime-created nodes can lack comfyClass (only .type is set): check both
 const nodeClass = (n) => n?.comfyClass || n?.type;
+// the node's minimum height right now (0 before it is attached to a graph)
+const minHeight = (n) => (n?.graph ? n.computeSize?.()?.[1] ?? 0 : 0);
 
 // compare slider module, loaded once on first use (?v= busts the browser cache)
 let comparerModule = null;
@@ -200,6 +202,7 @@ function updateSourceVisibility(node) {
   if (key === node._mmSourceKey) return;
   node._mmSourceKey = key;
   node._mmSourceShown = show;
+  const minBefore = minHeight(node);
   setWidgetObjVisible(node, sw, strShow);
   setWidgetObjVisible(node, combo, show);
   const before = node._mmSrcRows ?? 0;
@@ -208,8 +211,8 @@ function updateSourceVisibility(node) {
   if (after > before) {
     fitNodeSize(node);
   } else if (after < before && node.widgets?.some((w) => w.name === "comparer")) {
-    // comparer loaded: min height covers it; without it the saved size is kept
-    fitNodeSize(node, { shrinkHeight: true });
+    // take off only the hidden rows: a size the user set by hand survives
+    fitNodeSize(node, { shrinkBy: minBefore - minHeight(node) });
   }
   node.setDirtyCanvas?.(true, true);
 }
@@ -223,6 +226,7 @@ function updateSaveVisibility(node) {
   const cf = node.widgets?.find((w) => w.name === "custom_folder");
   if (!cf) return;
   const isCustom = String(node.widgets?.find((w) => w.name === "save_dir")?.value ?? SAVE_DIR_LOAD) === "custom folder";
+  const minBefore = minHeight(node);
   setWidgetObjVisible(node, cf, isCustom);
   if (node._mmChooseFolderBtn) setWidgetObjVisible(node, node._mmChooseFolderBtn, isCustom);
   const key = isCustom ? "c" : "";
@@ -234,8 +238,8 @@ function updateSaveVisibility(node) {
   if (after > before) {
     fitNodeSize(node);
   } else if (after < before && node.widgets?.some((w) => w.name === "comparer")) {
-    // comparer loaded: min height covers it; without it the saved size is kept
-    fitNodeSize(node, { shrinkHeight: true });
+    // take off only the hidden rows: a size the user set by hand survives
+    fitNodeSize(node, { shrinkBy: minBefore - minHeight(node) });
   }
   node.setDirtyCanvas?.(true, true);
 }
@@ -335,7 +339,9 @@ function applyAutoState(node) {
 }
 
 function addSaveButtons(node, entry, sourcePath, _variant) {
-  node._rtRemoveButtons?.();
+  // a rebuild (every run) swaps the buttons in place: no resize, so the
+  // node keeps the size the user gave it
+  node._rtRemoveButtons?.({ resize: false });
   const mk = (label) => {
     const b = node.addWidget("button", label, null, () => {});
     b.serialize = false;
@@ -491,13 +497,15 @@ function addSaveButtons(node, entry, sourcePath, _variant) {
   node._rtButtons = [btn1, btn2, btn3];
   applyAutoState(node);
   fitNodeSize(node);
-  node._rtRemoveButtons = () => {
+  node._rtRemoveButtons = ({ resize = true } = {}) => {
+    const minBefore = minHeight(node);
     for (const b of node._rtButtons || []) {
       const idx = node.widgets?.indexOf(b);
       if (idx != null && idx !== -1) node.widgets.splice(idx, 1);
     }
     node._rtButtons = null;
-    fitNodeSize(node, { shrinkHeight: true });
+    // buttons really gone (0 images): take off only their height
+    if (resize) fitNodeSize(node, { shrinkBy: minBefore - minHeight(node) });
     node.setDirtyCanvas?.(true, true);
   };
 }
