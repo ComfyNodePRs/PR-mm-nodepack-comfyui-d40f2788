@@ -136,7 +136,11 @@ knowledge goes stale.
   the dedicated `crop_width`/`crop_height` box) with `crop_orientation`
   (`auto` follows the frame), `crop_position` + offsets, `crop_seed` for
   `random`, and a live preview panel (`/mm/upscale/preview`) where the crop
-  window is draggable. Only the widgets that currently apply are shown;
+  window is draggable. With `snap` on the crop ratio is soft (both sides are
+  rounded to `multiple_of`); when the rounding is off by more than 0.1% a
+  `⚠ ratio …` note lands in `info` (and in the preview's `ratio_warning`),
+  naming the nearest exact size that still fits when one exists.
+  Only the widgets that currently apply are shown;
   legacy positional workflows are remapped by name on load.
 - **`MMLLMMultitool` ("LLM Multitool MM")** — vision/text LLM calls against
   llama.cpp, Ollama, Unsloth Studio, OpenAI-compatible servers; optional own

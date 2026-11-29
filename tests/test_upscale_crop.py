@@ -795,6 +795,127 @@ def test_every_crop_takes_the_largest_window_that_fits():
         # touching at least one edge is what "largest that fits" means
         assert w == 2048 or h == 3072, (kw, w, h)
 
+# ---------------------------------------------------------------- ratio warning
+#
+# With snap on, both crop sides are rounded to the multiple, so a named ratio
+# is only approximately met (4:5 with /16 -> 1264x1584 = 0.798). The size is
+# kept as-is (snap wins, the ratio is soft); the warning says so and suggests
+# the nearest EXACT size that is still a multiple and still fits the
+# upscaled frame. Pure integer rounding without snap stays below the 0.1%
+# tolerance and never warns.
+
+def _ratio_warn(cw, ch, rw, rh, mult, up_w, up_h):
+    return upscale_crop._ratio_warning(cw, ch, rw, rh, mult, up_w, up_h)
+
+
+def test_ratio_warning_off_ratio_gets_the_exact_suggestion():
+    # 4:5 with /16 on a 1296x1632 frame: 1264x1584 (0.798) is off, and
+    # 1280x1600 is the nearest exact size that is still a multiple of 16
+    # and still fits the frame
+    msg = _ratio_warn(1264, 1584, 4.0, 5.0, 16, 1296, 1632)
+    assert "ratio 4:5 not exact with /16" in msg, msg
+    assert "1264x1584 (0.798)" in msg, msg
+    assert "exact: 1280x1600" in msg, msg
+    # the suggestion is EXACTLY 4:5, a multiple of 16 on both sides, and
+    # fits the frame it is suggested for
+    assert abs(1280 / 1600 - 4 / 5) == 0
+    assert 1280 % 16 == 0 and 1600 % 16 == 0
+    assert 1280 <= 1296 and 1600 <= 1632
+
+
+def test_ratio_warning_omits_the_suggestion_when_nothing_fits():
+    # the frame is smaller than one multiple on the ratio (the smallest 4:5
+    # multiple of 16 is 64x80), so the message says it is off and stops there
+    msg = _ratio_warn(60, 90, 4.0, 5.0, 16, 60, 90)
+    assert "ratio 4:5 not exact with /16" in msg, msg
+    assert "60x90 (0.667)" in msg, msg
+    assert " - exact:" not in msg, msg
+
+
+def test_ratio_warning_exact_sizes_are_silent():
+    assert _ratio_warn(1280, 1600, 4.0, 5.0, 16, 1296, 1632) == ""
+    for cw in (128, 1024, 1536):
+        assert _ratio_warn(cw, cw, 1.0, 1.0, 16, 1296, 1632) == ""
+
+
+def test_ratio_warning_named_ratios_keep_their_name():
+    # flipped to landscape, 4:5 reads 5:4; 21:9 is stored as 64:27 but
+    # keeps its own name
+    assert upscale_crop._ratio_warning(1584, 1264, 5.0, 4.0, 16, 1632, 1296,
+                                       "4:5").startswith("ratio 5:4 ")
+    assert upscale_crop._ratio_warning(2048, 880, 64.0, 27.0, 16, 2100, 900,
+                                       "21:9").startswith("ratio 21:9 ")
+    # DIN is irrational: named DIN, and the suggestion is a small rational
+    # stand-in within the tolerance that is still reachable on a real frame
+    din = upscale_crop._ratio_warning(2048, 1440, 2.0 ** 0.5, 1.0, 16,
+                                      2304, 1632, "DIN")
+    assert din.startswith("ratio DIN not exact with /16"), din
+    sw, sh = (int(v) for v in din.split("exact: ")[1].split("x"))
+    assert sw % 16 == 0 and sh % 16 == 0 and sw <= 2304 and sh <= 1632, din
+    assert abs(sw / sh - 2.0 ** 0.5) / 2.0 ** 0.5 <= 0.001, din
+
+
+def test_ratio_warning_without_snap_never_fires():
+    # without snap the crop box is pure integer rounding of the exact shape,
+    # which stays below the 0.1% tolerance on any reasonable size
+    assert _ratio_warn(1845, 2306, 4.0, 5.0, 0.0, 3072, 4608) == ""
+
+
+@needs_comfy
+def test_execute_warns_when_snap_breaks_the_ratio():
+    # megapixels 2.0 lands the frame at 1264x1584 (both /16) on this source;
+    # the 4:5 window snaps to 1264x1584 = 0.798, off by 0.25% -> warning
+    r = run(image=image(1264, 1582), method="lanczos",
+            target_mode="megapixels", megapixels=2.0,
+            crop=True, crop_ratio="4:5", crop_orientation="auto",
+            snap=True, multiple_of=16)
+    w, h = int(r[0].shape[2]), int(r[0].shape[1])
+    assert (w, h) == (1264, 1584), (w, h)      # the size is kept, snap wins
+    assert "⚠ ratio 4:5" in r[3], r[3]
+    assert "not exact with /16" in r[3], r[3]
+
+
+@needs_comfy
+def test_execute_without_snap_does_not_warn():
+    # the same target without snap cuts exactly 4:5 -> no warning at all
+    r = run(image=image(1264, 1582), method="lanczos",
+            target_mode="megapixels", megapixels=2.0,
+            crop=True, crop_ratio="4:5", crop_orientation="auto",
+            snap=False, multiple_of=1)
+    w, h = int(r[0].shape[2]), int(r[0].shape[1])
+    assert (w, h) == (1264, 1580), (w, h)
+    assert "⚠ ratio" not in r[3], r[3]
+
+
+@needs_comfy
+def test_preview_ratio_warning_matches_the_node():
+    """The route carries the same soft-ratio warning the node's info line does,
+    and stays an empty string when the ratio is exact or no crop runs."""
+    upscale_crop._remember("rw", image(1264, 1582))
+    c = upscale_crop._LAST_IMAGE["rw"]
+
+    d = {"target_mode": "megapixels", "megapixels": 2.0, "method": "lanczos",
+         "snap": True, "multiple_of": 16, "crop": True, "crop_ratio": "4:5",
+         "crop_orientation": "auto"}
+    p = upscale_crop._preview(d, c)
+    r = run(image=image(1264, 1582), **d)
+    assert "ratio_warning" in p, p
+    assert p["ratio_warning"] and "ratio 4:5" in p["ratio_warning"], p
+    # the preview's warning is the very text the node's info line carries
+    assert ("⚠ " + p["ratio_warning"]) in r[3], (p["ratio_warning"], r[3])
+
+    # without snap the same run is exact -> empty warning
+    d2 = dict(d, snap=False, multiple_of=1)
+    p2 = upscale_crop._preview(d2, c)
+    assert p2["ratio_warning"] == "", p2
+
+    # and no crop at all -> the key is present but empty
+    p3 = upscale_crop._preview(
+        {"target_mode": "megapixels", "megapixels": 2.0, "method": "lanczos",
+         "snap": True, "multiple_of": 16, "crop": False}, c)
+    assert p3["ratio_warning"] == "", p3
+
+
 # ---------------------------------------------------------------- spatial
 #
 # The anchors, checked with a marker image: R encodes the x coordinate and G

@@ -24,7 +24,9 @@ import ctypes
 import logging
 import os
 import random
+from fractions import Fraction
 from io import BytesIO
+from math import gcd, lcm
 
 import numpy as np
 import torch
@@ -175,6 +177,94 @@ def _snap_inside(n, limit, mult):
         return limit_i
     snapped = max(m, int(round(n / m)) * m)
     return min(snapped, max_fit)
+
+
+def _ratio_shape(ratio, orientation, w, h):
+    """The requested (rw, rh) shape of a named ratio, after orientation.
+
+    Mirrors the normalisation _crop_rect applies before it picks the box:
+    'auto' follows the frame, a square frame keeps the table's own way and
+    a fixed orientation flips the table's pair when needed. 1:1 has no
+    'other way round' and keeps the table as written.
+    """
+    rw, rh = RATIOS[ratio]
+    if ratio != "1:1":
+        ar = rw / rh
+        if orientation == "auto" and w == h:
+            want_wide = None
+        elif orientation == "auto":
+            want_wide = w > h
+        else:
+            want_wide = orientation == "landscape"
+        if want_wide is not None and want_wide != (ar >= 1.0):
+            rw, rh = rh, rw
+    return rw, rh
+
+
+def _ratio_ab(rw, rh):
+    """(label, a, b) for a requested shape rw:rh, with a/b == rw/rh.
+
+    Integer shapes -- every named ratio except DIN, custom boxes, target
+    boxes -- keep the numbers the user typed, which is also the label.
+    DIN's sqrt(2) is irrational and takes the closest small rational
+    stand-in, which is all the warning and its suggestion can ever use.
+    """
+    ia, ib = int(round(float(rw))), int(round(float(rh)))
+    if ia >= 1 and ib >= 1 and abs(rw - ia) / ia < 1e-6 and abs(rh - ib) / ib < 1e-6:
+        return f"{ia}:{ib}", ia, ib
+    fr = Fraction(float(rw) / float(rh)).limit_denominator(100)
+    return f"{fr.numerator}:{fr.denominator}", fr.numerator, fr.denominator
+
+
+def _ratio_label(name, rw, rh, fallback):
+    """The label a warning shows: a named ratio keeps its own name (DIN,
+    21:9), flipped to the requested orientation; anything else falls back
+    to the reduced numbers."""
+    if name not in RATIOS:
+        return fallback
+    if name == "DIN" or name == "1:1" or (rw, rh) == RATIOS[name]:
+        return name
+    x, y = name.split(":")
+    return f"{y}:{x}"
+
+
+def _ratio_warning(cw, ch, rw, rh, mult, up_w, up_h, name=""):
+    """Warn when the final crop is only approximately the requested ratio.
+
+    Snapping rounds BOTH crop sides to the multiple, so a named ratio (4:5
+    with /16 after a megapixel target) can come back as 1264x1584 = 0.798
+    instead of 0.800. The size is kept as-is -- snap wins, the ratio is
+    soft; this says so. It also suggests the nearest EXACT size that is
+    still a multiple of mult and still fits the upscaled frame; pure
+    integer rounding without snap stays below the 0.1% tolerance and
+    returns "".
+
+    (rw, rh) is the shape as requested -- named ratio after orientation,
+    the custom crop box or the target box, (cw, ch) the crop that actually
+    left the node, (up_w, up_h) the frame it was cut from and mult the
+    snap multiple (under 1 = no snapping, then the suggestion is any
+    integer size on the ratio).
+    """
+    r = float(rw) / float(rh)
+    actual = float(cw) / float(ch)
+    if abs(actual - r) / r <= 0.001:
+        return ""
+
+    m = 1 if mult < 1.0 else max(1, int(round(mult)))
+    label, a, b = _ratio_ab(rw, rh)
+    label = _ratio_label(name, rw, rh, label)
+    g = gcd(a, b)
+    a, b = a // g, b // g
+    t0 = lcm(m // gcd(a, m), m // gcd(b, m))
+    t_max = min(int(up_w) // a, int(up_h) // b)
+
+    sugg = ""
+    if t_max >= t0:
+        t = min(range(t0, t_max + 1, t0), key=lambda t: abs(a * t - cw))
+        sugg = f" - exact: {a * t}x{b * t}"
+
+    return (f"ratio {label} not exact with /{m}: "
+            f"{int(cw)}x{int(ch)} ({actual:.3f}){sugg}")
 
 
 def _scale_for(w, h, mode, percent, factor, shortest, longest, megapixels,
@@ -350,24 +440,8 @@ def _crop_rect(w, h, ratio, orientation, cw, ch, position, off_x, off_y,
         box_w *= fit
         box_h *= fit
     else:
-        rw, rh = RATIOS[ratio]
+        rw, rh = _ratio_shape(ratio, orientation, w, h)
         ar = rw / rh
-        if ratio != "1:1":
-            # Normalise to the requested orientation, whichever way the table
-            # happens to write this format. 'auto' follows the source, which
-            # is what a mixed batch of portrait and landscape frames needs –
-            # a fixed orientation would cut a thin strip out of half of them.
-            # A square source is the exception: there is no "other way round"
-            # to follow, so the format keeps the table's own form – 4:5 stays
-            # portrait and 16:9 stays landscape.
-            if orientation == "auto" and w == h:
-                want_wide = None
-            elif orientation == "auto":
-                want_wide = w > h
-            else:
-                want_wide = orientation == "landscape"
-            if want_wide is not None and want_wide != (ar >= 1.0):
-                ar = 1.0 / ar
         # largest window of that shape that fits inside
         if (w / max(1.0, float(h))) > ar:
             box_h = float(h)
@@ -834,17 +908,22 @@ class MMUpscaleCrop(io.ComfyNode):
 
         # ---- crop, in normalised coordinates -------------------------------
         crop_note = "crop off"
+        ratio_req = None
         if crop:
             ref_w, ref_h = img_dims
             if exact_box:
                 # a box mode hands over its already-snapped box
                 box_w, box_h = exact_box
+                ratio_req = (float(box_w), float(box_h))
             elif crop_ratio == "custom":
                 # a dedicated crop box, with the target box as fallback
                 box_w = crop_width if crop_width is not None else target_width
                 box_h = crop_height if crop_height is not None else target_height
+                ratio_req = (float(box_w), float(box_h))
             else:
                 box_w, box_h = 0, 0
+                ratio_req = _ratio_shape(crop_ratio, crop_orientation,
+                                         ref_w, ref_h)
             rect = _crop_rect(ref_w, ref_h, crop_ratio, crop_orientation,
                               box_w, box_h, crop_position,
                               crop_offset_x, crop_offset_y, crop_seed, mult=mult)
@@ -870,6 +949,13 @@ class MMUpscaleCrop(io.ComfyNode):
         parts.append("no snap" if mult < 1 else f"/{int(round(mult))}")
         parts.append(crop_note)
         parts.extend(notes)
+        if ratio_req is not None:
+            # snap rounded the crop off the requested ratio: the size is kept,
+            # this says what it is off of and what would be exact
+            rw, rh = ratio_req
+            msg = _ratio_warning(w, h, rw, rh, mult, ref_w, ref_h, crop_ratio)
+            if msg:
+                parts.append("⚠ " + msg)
 
         return io.NodeOutput(out_image, w, h, " | ".join(parts))
 
@@ -992,6 +1078,7 @@ def _preview(data, cached):
         "free_ram_mb": round(avail_bytes / (1024 ** 2)) if avail_bytes else None,
         "rect": None,
         "crop": None,
+        "ratio_warning": "",
     }
 
     if bool(data.get("crop")) or exact_box:
@@ -1001,6 +1088,7 @@ def _preview(data, cached):
         pos = txt("crop_position", "center", CROP_POSITIONS)
         if exact_box:
             box_w, box_h = exact_box
+            ratio_req = (float(box_w), float(box_h))
         elif ratio == "custom":
             box_w = num("crop_width", 1024)
             box_h = num("crop_height", 1024)
@@ -1008,8 +1096,10 @@ def _preview(data, cached):
                 box_w = num("target_width", 1920)
             if data.get("crop_height") is None:
                 box_h = num("target_height", 1080)
+            ratio_req = (float(box_w), float(box_h))
         else:
             box_w, box_h = 0, 0
+            ratio_req = _ratio_shape(ratio, orient, up_w, up_h)
         rect = _crop_rect(up_w, up_h, ratio, orient, box_w, box_h,
                           pos, num("crop_offset_x", 0), num("crop_offset_y", 0),
                           int(num("crop_seed", 0)), mult=mult)
@@ -1021,6 +1111,9 @@ def _preview(data, cached):
         out["box"] = [box_w, box_h]
         out["orientation"] = orient
         out["position"] = pos
+        # the same soft-ratio warning the node's info line carries
+        out["ratio_warning"] = _ratio_warning(
+            cw, ch, ratio_req[0], ratio_req[1], mult, up_w, up_h, ratio)
 
     return out
 

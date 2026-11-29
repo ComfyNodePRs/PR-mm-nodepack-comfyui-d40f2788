@@ -529,6 +529,7 @@ function buildPreview(node) {
             if (d.png) bits.push("drag to place");
         }
         if (d.warning) bits.push("\u26a0 " + d.warning);
+        if (d.ratio_warning) bits.push("\u26a0 " + d.ratio_warning);
         return bits.join(" | ");
     }
 
@@ -577,7 +578,7 @@ function buildPreview(node) {
             window_.style.display = "none";
         }
 
-        status.style.color = d.oom ? "#ff6b6b" : d.warning ? "#f5b041" : MM_THEME.dim;
+        status.style.color = d.oom ? "#ff6b6b" : (d.warning || d.ratio_warning) ? "#f5b041" : MM_THEME.dim;
         status.textContent = describe(d);
         fitNodeSize(node, { shrinkHeight: true });
     }

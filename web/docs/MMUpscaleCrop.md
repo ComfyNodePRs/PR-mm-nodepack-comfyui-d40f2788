@@ -20,6 +20,7 @@ Resize an image and, if you want, crop it to a format — in one node, image in,
 
 - Only the widgets that currently apply are shown; a hidden widget keeps its value, so switching `target_mode` loses nothing.
 - A crop box bigger than the image shrinks proportionally to the largest window of that shape that fits.
+- With `snap` on, the crop ratio is kept as close as the multiple allows; a ⚠ in the preview and in `info` shows the exact size when it is off.
 - The upscaler model runs one pass at its native scale, then a single resize lands the target; tiling halves itself if GPU memory runs short and falls back to CPU.
 - RGBA (alpha) images keep their transparency automatically.
 - `downscale_only` / `upscale_only` in `resize_condition` leave the image untouched when the target would not really change the size.
