@@ -49,7 +49,8 @@ def _posix_file_dialog(mode: str, start_dir: str, name: str, env: dict) -> str:
     save = mode == "save"
     folder = mode == "folder"
     if sys.platform == "darwin":
-        loc = 'default location (POSIX file (system attribute "MM_START"))' if start_dir else ""
+        loc = ('default location (POSIX file (system attribute "MM_START"))'
+               if start_dir and os.path.isdir(start_dir) else "")
         if folder:
             cmd = ["osascript", "-e", f'POSIX path of (choose folder {loc})']
         elif save:

@@ -3,3 +3,4 @@ __pycache__/
 tmp/
 last_dir.json
 mm_nodepack_last_dir.json
+.vscode/

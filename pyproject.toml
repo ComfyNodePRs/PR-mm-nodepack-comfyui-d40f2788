@@ -1,12 +1,15 @@
 [project]
 name = "mm-nodepack-comfyui"
-description = "Four minimal, unified ComfyUI V3 nodes: Load Image MM, Preview Image MM, Upscale Crop MM, and LLM Multitool MM."
+description = "Four minimal, unified ComfyUI V3 nodes: Load Image MM, Preview & Save MM, Upscale Crop MM, and LLM Multitool MM."
 version = "0.2.1"
+readme = "README.md"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/metamountain/mm-nodepack-comfyui"
+"Bug Tracker" = "https://github.com/metamountain/mm-nodepack-comfyui/issues"
 
 [tool.comfy]
 PublisherId = "metamountain"

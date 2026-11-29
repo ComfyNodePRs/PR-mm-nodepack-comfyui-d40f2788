@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -315,6 +316,67 @@ def test_preview_view_entry(tmp_path):
         assert os.path.isfile(cache), "preview_view_entry: cached file still present after reuse"
 
 
+def _mm_prev_cache_files(temp_dir: str, source: str) -> list:
+    """The cached preview thumbnails of `source` inside `temp_dir`
+    (the name prefix is the source path hash)."""
+    import hashlib
+    h = hashlib.md5(os.path.abspath(source).encode("utf-8")).hexdigest()[:16]
+    return sorted(n for n in os.listdir(temp_dir)
+                  if n.startswith(f"mm_prev_{h}_") and n.endswith(".jpg"))
+
+
+def test_preview_view_entry_concurrent_threads(tmp_path):
+    """10 threads request the same external source at once: no exception, no None
+    entry (a thread that loses the write race serves the cache the winner wrote),
+    and exactly one cache file for the source (thread-unique temp names)."""
+    d = str(tmp_path)
+    inp2, outp2, tmp2 = os.path.join(d, "in"), os.path.join(d, "out"), os.path.join(d, "temp")
+    os.makedirs(tmp2)
+    src = _png(os.path.join(d, "external.png"), (300, 200))
+    results, errors = [], []
+
+    def call():
+        try:
+            results.append(preview_view_entry(src))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    with FolderPathsStub(make_folder_paths_stub(inp2, outp2, tmp2)):
+        threads = [threading.Thread(target=call) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert not errors, f"concurrent preview_view_entry raised: {errors[:3]}"
+    assert results and all(e is not None and e["type"] == "temp" for e in results), \
+        "concurrent callers never get None for an existing source"
+    assert len(_mm_prev_cache_files(tmp2, src)) == 1, \
+        "exactly one cache file for the source (no split temp names, no duplicate)"
+    leftovers = [n for n in os.listdir(tmp2) if n.endswith(".tmp")]
+    assert not leftovers, f"no leftover temp files: {leftovers}"
+
+
+def test_preview_view_entry_mtime_change_single_cache(tmp_path):
+    """When the source's mtime changes the thumbnail is rebuilt, and the stale
+    cache file of the same source (same path-hash prefix) is pruned: the temp
+    folder never accumulates one thumbnail per mtime."""
+    d = str(tmp_path)
+    inp2, outp2, tmp2 = os.path.join(d, "in"), os.path.join(d, "out"), os.path.join(d, "temp")
+    os.makedirs(tmp2)
+    src = _png(os.path.join(d, "ext2.png"), (300, 200))
+    with FolderPathsStub(make_folder_paths_stub(inp2, outp2, tmp2)):
+        e1 = preview_view_entry(src)
+        assert e1 is not None and e1["type"] == "temp"
+        assert _mm_prev_cache_files(tmp2, src) == [e1["filename"]], "one cache file for the source"
+        st = os.stat(src)
+        os.utime(src, (st.st_atime, st.st_mtime + 5.0))  # new mtime -> new thumbnail
+        e2 = preview_view_entry(src)
+        assert e2 is not None and e2["filename"] != e1["filename"], \
+            "mtime change -> new cache file (the old entry is not stale-served)"
+        assert _mm_prev_cache_files(tmp2, src) == [e2["filename"]], \
+            f"the stale thumbnail of the same source is pruned: {_mm_prev_cache_files(tmp2, src)}"
+
+
 # ---------------------------------------------------------------------------
 # LRUCache eviction
 # ---------------------------------------------------------------------------
@@ -331,6 +393,52 @@ def test_lru_cache_eviction_cap():
     assert len(c) == 3
     c.clear()
     assert len(c) == 0
+
+
+def test_lru_cache_thread_safe():
+    """8 threads hammer get/set/delete/contains/len/iter on a small cache for ~0.5 s
+    with a 1 us switch interval: without the lock, get() (an `in` + `[]` pair)
+    could see the key evicted between both reads and raise RuntimeError/KeyError."""
+    c = LRUCache(4)
+    errors = []
+    stop = False
+
+    def hammer(tid):
+        n = 0
+        while not stop:
+            k = f"k{tid}_{n % 7}"
+            try:
+                if n % 3 == 0:
+                    c[k] = n
+                elif n % 3 == 1:
+                    c.get(k, -1)
+                    _ = k in c
+                    _ = len(c)
+                    _ = list(iter(c))
+                else:
+                    try:
+                        del c[k]
+                    except KeyError:
+                        pass  # expected: the key is absent or was just deleted
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+                return
+            n += 1
+
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # force context switches between bytecodes
+    try:
+        threads = [threading.Thread(target=hammer, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        time.sleep(0.5)
+        stop = True
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(old)
+    assert not errors, f"LRUCache is not thread-safe: {errors[:3]}"
+    assert len(c) <= 4, "the entry cap still holds under concurrency"
 
 
 def test_origin_cache_is_capped_lru():
@@ -392,6 +500,60 @@ def test_last_dir_per_mode_and_legacy_migration(tmp_path):
             f"migration seeds all modes from the legacy dir: {migrated}"
         assert load_last_dir("open") == os.path.join(d, "old"), "migrated open value readable"
         assert load_last_dir("folder") == os.path.join(d, "old"), "migrated folder value readable"
+
+
+def test_save_last_dir_concurrent_threads(tmp_path):
+    """6 threads save distinct paths for the 3 modes at the same time: the memory
+    file is always parseable (module lock + atomic temp-file replace, never a
+    half-written JSON) and ends with one well-formed value per mode."""
+    d = str(tmp_path)
+    temp_dir = os.path.join(d, "temp")
+    os.makedirs(temp_dir)
+    modes = ("open", "save", "folder")
+    errors = []
+
+    def saver(tid):
+        for i in range(20):
+            try:
+                save_last_dir(os.path.join(d, f"dir_{tid}_{i}"), modes[i % 3])
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+    with FolderPathsStub(make_folder_paths_stub(os.path.join(d, "in"), os.path.join(d, "out"), temp_dir)):
+        threads = [threading.Thread(target=saver, args=(t,)) for t in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert not errors, f"concurrent save_last_dir raised: {errors[:3]}"
+    written = {}
+    for tid in range(6):
+        for i in range(20):
+            written.setdefault(modes[i % 3], set()).add(os.path.join(d, f"dir_{tid}_{i}"))
+    with open(os.path.join(temp_dir, "mm_nodepack_last_dir.json")) as f:
+        data = json.load(f)  # must always be parseable
+    assert set(data) == set(modes), f"all three modes present: {data}"
+    for mode in modes:
+        assert data[mode] in written[mode], \
+            f"final {mode} value was written by some thread (no lost/foreign write): {data[mode]}"
+
+
+def test_load_last_dir_corrupt_file_warns_once(tmp_path, monkeypatch, caplog):
+    """A memory file that exists but cannot be parsed: load_last_dir returns the
+    fallback ('') and logs ONE warning per process (module flag), not one per call."""
+    import logging as _logging
+    d = str(tmp_path)
+    temp_dir = os.path.join(d, "temp")
+    os.makedirs(temp_dir)
+    monkeypatch.setattr(py_paths, "_corrupt_last_dir_warned", False)
+    with FolderPathsStub(make_folder_paths_stub(os.path.join(d, "in"), os.path.join(d, "out"), temp_dir)):
+        with open(last_dir_file(), "w") as f:
+            f.write("{corrupt")
+        with caplog.at_level(_logging.WARNING, logger="py.paths"):
+            assert load_last_dir("open") == "", "corrupt file -> fallback '' (open)"
+            assert load_last_dir("save") == "", "corrupt file -> fallback '' (save)"
+        warnings = [r for r in caplog.records if "last-dir memory file" in r.getMessage()]
+        assert len(warnings) == 1, f"the corrupt file is logged once per process: {warnings}"
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +622,27 @@ def test_find_loader(tmp_path):
     one = {"5": L, "10": {"class_type": "EmptyImage", "inputs": {}},
            "11": {"class_type": "MMPreviewSave", "inputs": {"images": ["10", 0]}}}
     assert image_io.find_loader(one, "11", "auto")[0] == "5", "auto: only loader in the workflow"
+
+
+@needs_comfy
+def test_find_loader_ambiguous_bare_id(tmp_path):
+    """Several loaders share the bare ID (subgraph keys '12:5' and '13:5'): the
+    explicit select must report the ambiguity and name both, not say 'not found'."""
+    src = _png(tmp_path / "haus.png")
+    L = {"class_type": "MMLoadImage", "inputs": {"image": "x.png", "path": src}}
+    prompt = {"12:5": L, "13:5": dict(L)}
+    lid, note = image_io.find_loader(prompt, "99", "#5")
+    assert lid is None, "ambiguous select -> no loader returned"
+    assert note == "#5 is ambiguous: 12:5, 13:5", f"the message names both loaders: '{note}'"
+
+
+@needs_comfy
+def test_find_loader_exact_id_wins_over_subgraph(tmp_path):
+    """A top-level loader with exactly the selected ID wins over subgraph '…:5' keys."""
+    src = _png(tmp_path / "haus.png")
+    L = {"class_type": "MMLoadImage", "inputs": {"image": "x.png", "path": src}}
+    prompt = {"5": L, "12:5": dict(L)}
+    assert image_io.find_loader(prompt, "99", "#5") == ("5", "")
 
 
 @needs_comfy
@@ -591,6 +774,31 @@ def test_source_from_prompt_subgraph_id_fallback(tmp_path):
         image_io._LAST_RESOLVED.pop("7", None)
 
 
+@needs_comfy
+def test_source_from_prompt_bare_id_not_reused_across_loaders(tmp_path):
+    """The bare-ID _LAST_RESOLVED fallback ('5') must not answer for a subgraph
+    loader ('12:5') when the bare ID is itself a node of the prompt: it then
+    belongs to a different, top-level loader. With only '12:5' in the prompt
+    the fallback still works."""
+    a = os.path.abspath(str(_png(tmp_path / "a.png")))
+    folder_loader = {"class_type": "MMLoadImage",
+                     "inputs": {"image": "", "path": "", "mode": "folder",
+                                "folder": ["1", 0]}}  # folder wired to a node
+    try:
+        image_io._LAST_RESOLVED["5"] = a
+        prompt = {"5": {"class_type": "MMLoadImage",
+                        "inputs": {"image": "x.png", "path": a}},
+                  "12:5": dict(folder_loader)}
+        assert image_io.source_from_prompt(prompt, "12:5") is None, \
+            "bare-ID entry of another top-level loader must not be reused for '12:5'"
+        prompt2 = {"12:5": dict(folder_loader)}
+        s = image_io.source_from_prompt(prompt2, "12:5")
+        assert s is not None and s["path"] == a, \
+            "bare-ID fallback works when the bare ID is not a node of the prompt"
+    finally:
+        image_io._LAST_RESOLVED.pop("5", None)
+
+
 # ---------------------------------------------------------------------------
 # MMPreviewSave: _save_batch always embeds the PNG workflow metadata
 # ---------------------------------------------------------------------------
@@ -669,6 +877,35 @@ def test_win_dialog_script_empty_name_guard():
         f"lpstrFile start_dir join must be guarded by a non-empty name: {lines[i + 1]}"
     assert lines[i + 2] == "first = os.path.join(start_dir, first)", "guard must protect the join itself"
     assert "COM" not in "".join(lines[i:i + 3]), "the name logic must not touch the IFileDialog vtable"
+
+
+def test_dialog_macos_start_dir(monkeypatch, tmp_path):
+    """The macOS osascript call anchors the dialog at the start folder only when
+    that folder exists: a nonexistent start dir (e.g. a remembered folder that
+    disappeared) must not produce a broken 'default location' anchor."""
+    import subprocess as _subprocess
+    from py import dialog
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return types.SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(_subprocess, "run", fake_run)
+
+    dialog._posix_file_dialog("folder", str(tmp_path / "no-such-dir"), "", {})
+    assert len(calls) == 1 and calls[0][0] == "osascript", f"macOS folder dialog via osascript: {calls}"
+    joined = " ".join(calls[0])
+    assert "choose folder" in joined, f"folder-mode osascript command: {joined}"
+    assert "default location" not in joined, \
+        "a nonexistent start dir must not produce a 'default location' anchor"
+
+    calls.clear()
+    dialog._posix_file_dialog("folder", str(tmp_path), "", {})
+    joined = " ".join(calls[0])
+    assert "default location" in joined, "an existing start dir anchors the dialog"
 
 
 def test_save_tensor_accepts_single_batch_4d_tensor(tmp_path):
@@ -1118,6 +1355,39 @@ def test_loader_folder_seeded_and_wraparound(tmp_path, monkeypatch):
             "unlinked image_list stays the single loaded image"
     finally:
         image_io._LAST_RESOLVED.pop("5", None)
+
+
+# ---------------------------------------------------------------------------
+# packaging: pyproject.toml metadata
+# ---------------------------------------------------------------------------
+
+def test_packaging_pyproject():
+    """pyproject.toml: the version is unchanged, the packaging metadata is
+    complete, and the description names every node (the display names from
+    define_schema, when comfy_api is available)."""
+    try:
+        import tomllib
+    except ImportError:
+        pytest.skip("tomllib not available (Python < 3.11)")
+    with open(os.path.join(REPO_ROOT, "pyproject.toml"), "rb") as f:
+        data = tomllib.load(f)
+    project = data["project"]
+    desc = project["description"]
+    assert project["version"] == "0.2.1", "the version must not change"
+    assert project.get("readme") == "README.md", "packaging metadata: readme"
+    assert project.get("requires-python") == ">=3.10", "packaging metadata: requires-python"
+    assert project["urls"].get("Bug Tracker") == \
+        "https://github.com/metamountain/mm-nodepack-comfyui/issues", "packaging metadata: bug tracker"
+    if not COMFY_AVAILABLE:
+        pytest.skip("comfy_api not available: display names cannot be read from the schemas")
+    from py import llm_multitool, upscale_crop
+    names = set()
+    for node in image_io.NODE_LIST + upscale_crop.NODE_LIST + llm_multitool.NODE_LIST:
+        names.add(node.define_schema().display_name)
+    assert names == {"Load Image MM", "Preview & Save MM", "Upscale Crop MM", "LLM Multitool MM"}, \
+        f"node display names: {sorted(names)}"
+    for name in sorted(names):
+        assert name in desc, f"the pyproject description must name every node ('{name}' is missing)"
 
 
 if __name__ == "__main__":

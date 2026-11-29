@@ -6,8 +6,10 @@ With the file access policy active (shared server) every resolution authorizes
 its results before any further use: sources and folders against the approved
 read roots (ComfyUI input/output) and targets against the output root."""
 import json
+import logging
 import os
 import random
+import threading
 
 from .common import (
     IMAGE_EXTS,
@@ -22,6 +24,9 @@ from .common import (
 )
 
 _ORIGIN_CACHE = LRUCache(64)  # (upload path, mtime, size) -> identical originals in the output tree
+
+_last_dir_lock = threading.Lock()  # serializes read-modify-write of the last-dir memory file
+_corrupt_last_dir_warned = False  # a corrupt memory file is logged once per process
 
 
 def _md5(p: str) -> str:
@@ -311,11 +316,21 @@ def last_dir_file() -> str:
 
 def load_last_dir(mode: str = "open") -> str:
     """Persisted last dialog folder for `mode` ('' = none). A legacy file that
-    holds one shared 'dir' entry answers with that dir for every mode."""
+    holds one shared 'dir' entry answers with that dir for every mode. A file
+    that exists but cannot be parsed is logged once per process and treated
+    as empty (the remembered folder resets)."""
+    global _corrupt_last_dir_warned
     try:
         with open(last_dir_file(), "r") as f:
             data = json.load(f)
-    except Exception:  # noqa: BLE001
+    except FileNotFoundError:
+        return ""
+    except Exception as e:  # noqa: BLE001 – file exists but is unreadable or not JSON
+        if not _corrupt_last_dir_warned:
+            _corrupt_last_dir_warned = True
+            logging.getLogger(__name__).warning(
+                "[MM Nodepack] last-dir memory file could not be read (%s); the remembered folder is reset",
+                type(e).__name__)
         return ""
     if not isinstance(data, dict):
         return ""
@@ -328,23 +343,35 @@ def load_last_dir(mode: str = "open") -> str:
 
 def save_last_dir(path: str, mode: str = "open") -> None:
     """Persist the last dialog folder per mode (survives reboot). A legacy
-    single-'dir' file is migrated: its dir seeds every mode exactly once."""
-    try:
-        p = last_dir_file()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        data = None
+    single-'dir' file is migrated: its dir seeds every mode exactly once.
+    The whole read-modify-write runs under a module lock and the write goes
+    through a thread-unique temp file + os.replace, so concurrent dialog
+    closes never corrupt the file or lose each other's folders."""
+    with _last_dir_lock:
         try:
-            with open(p, "r") as f:
-                stored = json.load(f)
-            if isinstance(stored, dict) and "dir" in stored:
-                data = {m: stored.get("dir", "") for m in ("open", "save", "folder")}
-            elif isinstance(stored, dict):
-                data = stored
-        except Exception:  # noqa: BLE001 – unreadable/missing file: start fresh
+            p = last_dir_file()
+            os.makedirs(os.path.dirname(p), exist_ok=True)
             data = None
-        data = data if data is not None else {}
-        data[mode] = path
-        with open(p, "w") as f:
-            json.dump(data, f)
-    except Exception:  # noqa: BLE001 – a failed write must never break the dialog
-        pass
+            try:
+                with open(p, "r") as f:
+                    stored = json.load(f)
+                if isinstance(stored, dict) and "dir" in stored:
+                    data = {m: stored.get("dir", "") for m in ("open", "save", "folder")}
+                elif isinstance(stored, dict):
+                    data = stored
+            except Exception:  # noqa: BLE001 – unreadable/missing file: start fresh
+                data = None
+            data = data if data is not None else {}
+            data[mode] = path
+            tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp, "w") as f:
+                    json.dump(data, f)
+                os.replace(tmp, p)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.unlink(tmp)
+                except OSError:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001 – a failed write must never break the dialog
+            pass

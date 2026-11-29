@@ -30,6 +30,7 @@ error (no key, no env-var value, no URL with credentials).
 """
 import atexit
 import base64
+import csv
 import json
 import logging
 import os
@@ -43,7 +44,7 @@ import time
 from urllib.parse import urlsplit
 
 import requests
-from io import BytesIO
+from io import BytesIO, StringIO
 
 import numpy as np
 from PIL import Image
@@ -749,14 +750,22 @@ def _local_served():
 
 def _is_llama_server(pid: int) -> bool:
     """True if `pid` is still our server binary (PIDs get reused)."""
+    if os.name == "nt":
+        # the image name compared EXACTLY, case-insensitive: a substring scan of
+        # the raw tasklist output would also match e.g. 'llama-server-old.exe'
+        expected = {"llama-server.exe"}
+        if LLAMA_SERVER_BIN:
+            expected.add(os.path.basename(LLAMA_SERVER_BIN).lower())
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True).stdout
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        rows = list(csv.reader(StringIO(out)))
+        return any(r and r[0].strip().lower() in expected for r in rows)
     names = {b"llama-server"}
     if LLAMA_SERVER_BIN:
         names.add(os.path.splitext(os.path.basename(LLAMA_SERVER_BIN))[0].lower().encode())
-    if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                             capture_output=True).stdout
-    else:
-        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True).stdout
+    out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True).stdout
     return any(n in out.lower() for n in names)
 
 
@@ -770,18 +779,17 @@ def _log_tail(n=8) -> str:
 
 def _stop_local_server():
     global _local_proc, _local_label
+    proc = None
     with _local_lock:
         if _local_proc is not None and _local_proc.poll() is None:
             _local_proc.terminate()
-            try:
-                _local_proc.wait(10)
-            except subprocess.TimeoutExpired:
-                _local_proc.kill()
+        proc = _local_proc
         _local_proc, _local_label = None, None
         # Server left over from an earlier ComfyUI run: only kill it if it is ours.
         if os.path.exists(_PID_FILE):
             try:
-                pid = int(open(_PID_FILE).read().strip())
+                with open(_PID_FILE) as f:
+                    pid = int(f.read().strip())
                 if _is_llama_server(pid):
                     os.kill(pid, signal.SIGTERM)    # Windows: TerminateProcess
             except (ValueError, OSError):
@@ -790,13 +798,33 @@ def _stop_local_server():
                 os.remove(_PID_FILE)
             except OSError:
                 pass
-        for _ in range(20):    # wait until the port is free
-            if _local_served() is None:
-                return
-            time.sleep(0.5)
+    if proc is not None:
+        # the up-to-10 s wait for the port to close runs OUTSIDE the lifecycle
+        # lock: a queued run or the atexit hook must not be blocked by it
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    for _ in range(20):    # wait until the port is free (outside the lock)
+        if _local_served() is None:
+            return
+        time.sleep(0.5)
 
 
-atexit.register(_stop_local_server)
+def _atexit_stop_local_server():
+    """atexit hook: stop the managed server, but never hang the interpreter
+    shutdown: if another thread still holds the lifecycle lock, skip the stop."""
+    if not _local_lock.acquire(timeout=2):
+        logging.getLogger(__name__).warning(
+            "[MM Nodepack] atexit: local llama-server stop skipped (lifecycle lock is busy)")
+        return
+    try:
+        _stop_local_server()
+    finally:
+        _local_lock.release()
+
+
+atexit.register(_atexit_stop_local_server)
 
 
 def _post_quiet(url: str, payload: dict, h: dict, timeout: int, cap: int = None) -> bool:

@@ -135,7 +135,16 @@ def find_loader(prompt, my_id, select="auto"):
     sel = str(select or "").strip().lstrip("#").strip()
     if sel and sel.lower() != "auto":
         hit = [k for k in loaders if str(k) == sel or str(k).endswith(":" + sel)]
-        return (hit[0], "") if len(hit) == 1 else (None, f"source #{sel}: no Load Image MM with that number")
+        if len(hit) == 1:
+            return hit[0], ""
+        if sel in hit:
+            # a top-level node with exactly that ID wins over subgraph '…:5' entries
+            return sel, ""
+        if hit:
+            # several loaders share the bare ID (e.g. '12:5' and '13:5'): a bare
+            # 'not found' message would hide the real problem
+            return None, f"#{sel} is ambiguous: {', '.join(sorted(hit))}"
+        return None, f"source #{sel}: no Load Image MM with that number"
     found, seen = [], set()
     me = prompt.get(str(my_id)) or {}
     stack = [v for v in [(me.get("inputs") or {}).get("images")] if isinstance(v, list)]
@@ -171,8 +180,14 @@ def source_from_prompt(prompt, loader_id):
             p, _, _ = resolve_folder_image(folder, bool(batch_mode), int(index))
             return make_source(p)
         # subgraph-safe: the loader may be known by its full prompt key ('3:7') or
-        # its plain node number ('7') – the execute side wrote either form
-        last = _LAST_RESOLVED.get(str(loader_id)) or _LAST_RESOLVED.get(str(loader_id).split(":")[-1])
+        # by its plain node number ('7') – the execute side wrote either form. The
+        # bare-ID entry is only reused when that bare ID is not itself a node of
+        # THIS prompt: otherwise it belongs to a different, top-level loader.
+        last = _LAST_RESOLVED.get(str(loader_id))
+        if last is None:
+            bare = str(loader_id).split(":")[-1]
+            if bare not in prompt:
+                last = _LAST_RESOLVED.get(bare)
         if last and os.path.isfile(last):
             return make_source(last)
         return None
@@ -615,13 +630,14 @@ def register_routes():
                         try:
                             files = list_folder_images(p)
                             count = len(files)
-                            # preview_view_entry: folders outside input/ still get a /view thumbnail
-                            first_view = preview_view_entry(files[0]) if files else None
+                            # preview_view_entry: folders outside input/ still get a /view
+                            # thumbnail (disk I/O -> off the event loop)
+                            first_view = await asyncio.to_thread(preview_view_entry, files[0]) if files else None
                         except Exception:  # noqa: BLE001
                             pass
                     return web.json_response({"ok": True, "path": p, "count": count, "view": first_view})
-                return web.json_response({"ok": True, "path": p,
-                                          "view": preview_view_entry(p) if p and mode == "open" else None})
+                view = await asyncio.to_thread(preview_view_entry, p) if p and mode == "open" else None
+                return web.json_response({"ok": True, "path": p, "view": view})
             except Exception as e:  # noqa: BLE001
                 return json_error(str(e))
 
@@ -645,13 +661,15 @@ def register_routes():
         async def _preview(request):
             # live preview of the loader's current file (compare-hold without re-run).
             data = await request.json()
-            status, payload = handle_preview(data, _restricted(request))
+            # thumbnail/decode does disk I/O: keep the event loop free
+            status, payload = await asyncio.to_thread(handle_preview, data, _restricted(request))
             return web.json_response(payload, status=status)
 
         @PromptServer.instance.routes.post("/mm/image/save")
         async def _save(request):
             data = await request.json()
-            status, payload = handle_save(data, _restricted(request))
+            # save_tensor decodes + encodes the whole batch: keep the event loop free
+            status, payload = await asyncio.to_thread(handle_save, data, _restricted(request))
             return web.json_response(payload, status=status)
     except Exception as e:  # noqa: BLE001 - without a server (unit tests) no route
         logging.getLogger(__name__).warning("[MM Nodepack] routes not registered (%s): %s", type(e).__name__, e)

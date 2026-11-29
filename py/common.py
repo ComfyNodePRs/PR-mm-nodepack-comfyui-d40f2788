@@ -15,6 +15,8 @@ import json
 import os
 import re
 import stat
+import threading
+import uuid
 from collections import OrderedDict
 
 import numpy as np
@@ -205,42 +207,57 @@ def _pick_free(base: str, ext: str, taken=()) -> str:
 
 class LRUCache:
     """Dict with a hard entry cap: the least recently used entry is evicted first,
-    so the cache can never grow unbounded (used for _ORIGIN_CACHE)."""
+    so the cache can never grow unbounded (used for _ORIGIN_CACHE). Thread-safe:
+    every method runs under one re-entrant lock, because the shared instances are
+    touched from the queue worker threads and the asyncio route thread pool at
+    the same time (an unlocked get() could raise RuntimeError/KeyError)."""
 
     def __init__(self, maxsize: int = 64):
         self.maxsize = int(maxsize)
         self._data = OrderedDict()
+        self._lock = threading.RLock()
 
     def __contains__(self, key) -> bool:
-        return key in self._data
+        with self._lock:
+            return key in self._data
 
     def __getitem__(self, key):
-        value = self._data[key]
-        self._data.move_to_end(key)
-        return value
+        with self._lock:
+            value = self._data[key]
+            self._data.move_to_end(key)
+            return value
 
     def __setitem__(self, key, value):
-        self._data[key] = value
-        self._data.move_to_end(key)
-        while len(self._data) > self.maxsize:
-            self._data.popitem(last=False)
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
 
     def __delitem__(self, key):
-        del self._data[key]
+        with self._lock:
+            del self._data[key]
 
     def get(self, key, default=None):
-        if key in self._data:
-            return self[key]
-        return default
+        with self._lock:
+            try:
+                value = self._data[key]
+                self._data.move_to_end(key)
+                return value
+            except KeyError:
+                return default
 
     def __len__(self):
-        return len(self._data)
+        with self._lock:
+            return len(self._data)
 
     def __iter__(self):
-        return iter(self._data)
+        with self._lock:
+            return iter(list(self._data))
 
     def clear(self):
-        self._data.clear()
+        with self._lock:
+            self._data.clear()
 
 
 def get_folder_paths():
@@ -438,12 +455,18 @@ def preview_view_entry(p: str):
         return None
     try:
         import hashlib
-        h = hashlib.md5(f"{os.path.abspath(p)}|{st.st_mtime}|{st.st_size}".encode("utf-8")).hexdigest()[:16]
-        fname = f"mm_prev_{h}.jpg"
-        cache = os.path.join(fp.get_temp_directory(), fname)
+        # hash of the source PATH only: the name prefix identifies the source, so
+        # stale thumbnails of the same file (mtime/size are the differing suffix)
+        # can be found by prefix and pruned when a new one is written
+        h = hashlib.md5(os.path.abspath(p).encode("utf-8")).hexdigest()[:16]
+        fname = f"mm_prev_{h}_{st.st_mtime_ns}_{st.st_size}.jpg"
+        tdir = fp.get_temp_directory()
+        cache = os.path.join(tdir, fname)
+        tmp = None
+        wrote = False
         if not os.path.exists(cache):
-            os.makedirs(fp.get_temp_directory(), exist_ok=True)
-            tmp = f"{cache}.{os.getpid()}.tmp"
+            os.makedirs(tdir, exist_ok=True)
+            tmp = f"{cache}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             try:
                 with open_verified(p) as f, Image.open(f) as im:
                     im = ImageOps.exif_transpose(im)
@@ -451,12 +474,42 @@ def preview_view_entry(p: str):
                     im.thumbnail((1024, 1024))
                     im.save(tmp, "JPEG", quality=88)
                 os.replace(tmp, cache)  # atomic: the served file is never half-written
+                tmp = None              # consumed by the replace: nothing to clean up
+                wrote = True
             except OSError:
-                try:
-                    os.unlink(tmp)
-                except OSError:  # noqa: BLE001
-                    pass
-                return None
+                if not os.path.exists(cache):
+                    # decode/write failed and no other thread filled the cache: give up
+                    raise
+                # race: another thread wrote the same cache file meanwhile - serve it
+        if wrote:
+            _prune_old_previews(tdir, f"mm_prev_{h}_", fname)
+        if tmp is not None:
+            try:  # the own temp file is removed on every failure path
+                os.unlink(tmp)
+            except OSError:  # noqa: BLE001
+                pass
         return {"filename": fname, "subfolder": "", "type": "temp"}
     except OSError:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:  # noqa: BLE001
+                pass
         return None
+
+
+def _prune_old_previews(tdir: str, prefix: str, keep: str) -> None:
+    """Best-effort cleanup of stale preview thumbnails of one source: files in `tdir`
+    whose name starts with `prefix` (the source-path hash) are older versions of the
+    same source (different mtime/size in the suffix) and are removed, except `keep`.
+    In-flight temp files (*.tmp) and other sources' thumbnails are never touched;
+    any error is ignored so cleanup can never break a served thumbnail."""
+    try:
+        for name in os.listdir(tdir):
+            if name.startswith(prefix) and name != keep and not name.endswith(".tmp"):
+                try:
+                    os.unlink(os.path.join(tdir, name))
+                except OSError:  # noqa: BLE001
+                    pass
+    except OSError:  # noqa: BLE001
+        pass

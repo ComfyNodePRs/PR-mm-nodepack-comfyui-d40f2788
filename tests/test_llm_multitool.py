@@ -928,3 +928,32 @@ def test_make_room_frees_only_when_short(monkeypatch):
 def test_make_room_without_comfy(monkeypatch):
     monkeypatch.setitem(sys.modules, "comfy.model_management", None)
     assert llm_multitool._make_room(1) is None
+
+
+@needs_comfy
+def test_is_llama_server_exact_image_name(monkeypatch):
+    """The Windows check compares the tasklist image name EXACTLY
+    (case-insensitive) against 'llama-server.exe': a lookalike such as
+    'llama-server-old.exe' is not our server (a substring scan of the raw
+    tasklist output used to let it through and kill an innocent process)."""
+    import subprocess as _subprocess
+    import types
+    if os.name != "nt":
+        pytest.skip("the tasklist branch is Windows-only")
+    monkeypatch.setattr(llm_multitool, "LLAMA_SERVER_BIN", "")
+
+    def fake_run(stdout: bytes):
+        def _run(cmd, **kw):
+            assert cmd[0] == "tasklist" and "CSV" in cmd, f"expected tasklist /FO CSV: {cmd}"
+            return types.SimpleNamespace(stdout=stdout)
+        monkeypatch.setattr(_subprocess, "run", _run)
+
+    # our binary (the CSV image-name column, case-insensitive)
+    fake_run(b'"LLAMA-SERVER.EXE","Console","1","1234","12,340 K"\r\n')
+    assert llm_multitool._is_llama_server(1234) is True, "llama-server.exe is our server"
+    # a lookalike name must be rejected (a substring match would have passed it)
+    fake_run(b'"llama-server-old.exe","Console","1","1234","12,340 K"\r\n')
+    assert llm_multitool._is_llama_server(1234) is False, "llama-server-old.exe is NOT our server"
+    # the filter found no process
+    fake_run(b'INFO: No tasks running match the specified criteria.\r\n')
+    assert llm_multitool._is_llama_server(1234) is False, "no matching task -> not our server"
