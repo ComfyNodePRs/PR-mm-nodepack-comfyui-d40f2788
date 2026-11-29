@@ -236,17 +236,16 @@ export class ComparerWidget {
     const height = (this._bottom ?? nodeHeight - this._belowHeight()) - y - reserve;
     if (height <= 0) return null;
     const widgetAspect = nodeWidth / height;
-    let targetWidth, targetHeight, offsetX = 0;
+    let targetWidth, targetHeight;
     if (imageAspect > widgetAspect) {
       targetWidth = nodeWidth;
       targetHeight = nodeWidth / imageAspect;
     } else {
       targetHeight = height;
       targetWidth = height * imageAspect;
-      offsetX = (nodeWidth - targetWidth) / 2;
     }
     const widthMultiplier = image.naturalWidth / targetWidth;
-    const destX = (nodeWidth - targetWidth) / 2;   // === offsetX
+    const destX = (nodeWidth - targetWidth) / 2;
     const destY = y + (height - targetHeight) / 2;
     const destHeight = targetHeight;
     let destWidth = targetWidth;

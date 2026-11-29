@@ -30,9 +30,9 @@ sys.path.insert(0, REPO_ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
-    from py import llm_multitool  # noqa: E402
+    from py import llm_multitool
     COMFY_AVAILABLE = True
-except Exception:  # noqa: BLE001 – plain venv without ComfyUI's site-packages
+except Exception:  # plain venv without ComfyUI's site-packages
     llm_multitool = None
     COMFY_AVAILABLE = False
 

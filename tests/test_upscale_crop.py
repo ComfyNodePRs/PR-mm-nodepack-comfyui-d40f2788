@@ -28,12 +28,12 @@ sys.path.insert(0, REPO_ROOT)
 # sys.path, so make conftest_helpers importable explicitly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from conftest_helpers import make_folder_paths_stub  # noqa: E402
+from conftest_helpers import make_folder_paths_stub
 
 try:
-    from py import upscale_crop  # noqa: E402
+    from py import upscale_crop
     COMFY_AVAILABLE = True
-except Exception:  # noqa: BLE001 – plain venv without ComfyUI's site-packages
+except Exception:  # plain venv without ComfyUI's site-packages
     upscale_crop = None
     COMFY_AVAILABLE = False
 
@@ -428,8 +428,8 @@ def test_default_45_portrait_on_a_portrait_source():
 @needs_comfy
 def test_orientation_flips_the_format():
     p = _crop(crop_ratio="4:5", crop_orientation="portrait")[:2]
-    l = _crop(crop_ratio="4:5", crop_orientation="landscape")[:2]
-    assert p[0] / p[1] < 1 < l[0] / l[1], (p, l)
+    la = _crop(crop_ratio="4:5", crop_orientation="landscape")[:2]
+    assert p[0] / p[1] < 1 < la[0] / la[1], (p, la)
 
 
 @needs_comfy

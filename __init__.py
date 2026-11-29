@@ -9,8 +9,10 @@ if "pytest" not in sys.modules:
     from comfy_api.latest import ComfyExtension
 
     from .py.image_io import NODE_LIST, register_routes
-    from .py.upscale_crop import NODE_LIST as UPSCALE_NODES, register_routes as register_upscale_routes
-    from .py.llm_multitool import NODE_LIST as LLM_NODES, register_routes as register_llm_routes
+    from .py.llm_multitool import NODE_LIST as LLM_NODES
+    from .py.llm_multitool import register_routes as register_llm_routes
+    from .py.upscale_crop import NODE_LIST as UPSCALE_NODES
+    from .py.upscale_crop import register_routes as register_upscale_routes
 
     register_routes()
     register_upscale_routes()

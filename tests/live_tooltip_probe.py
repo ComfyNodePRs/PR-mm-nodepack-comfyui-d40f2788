@@ -40,22 +40,17 @@ Notes:
     reported as blocked.
 """
 import argparse
-import io
 import json
 import os
-import re
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from PIL import Image
-
 from _proc_guard import kill_with_parent
-
+from PIL import Image
 
 COMFY_PYTHON = r"D:\ComfyUI_windows_portable\python_embeded\python.exe"
 COMFY_MAIN = r"D:\ComfyUI_windows_portable\ComfyUI\main.py"
@@ -286,8 +281,10 @@ JS_CLEANUP = """() => {
 
 def rect_overlap(a, b):
     """a/b = (x, y, w, h) in viewport coords -> overlap area in px^2."""
-    x0 = max(a[0], b[0]); y0 = max(a[1], b[1])
-    x1 = min(a[0] + a[2], b[0] + b[2]); y1 = min(a[1] + a[3], b[1] + b[3])
+    x0 = max(a[0], b[0])
+    y0 = max(a[1], b[1])
+    x1 = min(a[0] + a[2], b[0] + b[2])
+    y1 = min(a[1] + a[3], b[1] + b[3])
     if x1 <= x0 or y1 <= y0:
         return 0.0
     return (x1 - x0) * (y1 - y0)

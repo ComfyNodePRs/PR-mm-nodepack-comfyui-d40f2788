@@ -366,7 +366,7 @@ app.registerExtension({
 
         // Wiring or unwiring an input can change what has to stay visible.
         const onConnections = nodeType.prototype.onConnectionsChange;
-        nodeType.prototype.onConnectionsChange = function (slot, type, isConnect, linkIds) {
+        nodeType.prototype.onConnectionsChange = function (_slot, _type, _isConnect, _linkIds) {
             onConnections?.apply(this, arguments);
             updateVisibility(this);
         };

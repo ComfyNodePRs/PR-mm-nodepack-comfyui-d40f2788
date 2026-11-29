@@ -29,9 +29,8 @@ from io import BytesIO
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
-
 from comfy_api.latest import io
+from PIL import Image
 
 from .common import (
     CATEGORY,
@@ -235,19 +234,19 @@ def _available_ram_bytes():
             st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
                 return int(st.ullAvailPhys)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) * 1024
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     try:
         import psutil
         return int(psutil.virtual_memory().available)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -500,7 +499,7 @@ def _load_upscale_model(name):
     if model is not None:
         return model
 
-    from spandrel import ModelLoader, ImageModelDescriptor
+    from spandrel import ImageModelDescriptor, ModelLoader
 
     path = get_folder_paths().get_full_path_or_raise("upscale_models", name)
     sd = _cu.load_torch_file(path, safe_load=True)
@@ -605,7 +604,7 @@ def _model_options():
     which the node treats as 'no model selected' and falls back to lanczos."""
     try:
         names = list(get_folder_paths().get_filename_list("upscale_models") or [])
-    except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests)
+    except Exception:  # no ComfyUI runtime (unit tests)
         names = []
     models = _rank_models(names)
     if not models:
@@ -711,25 +710,44 @@ class MMUpscaleCrop(io.ComfyNode):
         # instead of omitting it, which otherwise blows up in the float()/int()
         # conversion before this ever runs. crop_width and crop_height are the
         # exception: None there means "fall back to the target box".
-        if target_mode is None: target_mode = "scale_factor"
-        if scale_factor is None: scale_factor = 2.0
-        if scale_percent is None: scale_percent = 200.0
-        if shortest_side is None: shortest_side = 1024
-        if longest_side is None: longest_side = 2048
-        if megapixels is None: megapixels = 2.0
-        if target_width is None: target_width = 1920
-        if target_height is None: target_height = 1080
-        if resize_condition is None: resize_condition = "always"
-        if method is None: method = "lanczos"
-        if snap is None: snap = False
-        if multiple_of is None: multiple_of = 8
-        if crop is None: crop = False
-        if crop_ratio is None: crop_ratio = "16:9"
-        if crop_orientation is None: crop_orientation = "auto"
-        if crop_position is None: crop_position = "center"
-        if crop_offset_x is None: crop_offset_x = 0
-        if crop_offset_y is None: crop_offset_y = 0
-        if crop_seed is None: crop_seed = 0
+        if target_mode is None:
+            target_mode = "scale_factor"
+        if scale_factor is None:
+            scale_factor = 2.0
+        if scale_percent is None:
+            scale_percent = 200.0
+        if shortest_side is None:
+            shortest_side = 1024
+        if longest_side is None:
+            longest_side = 2048
+        if megapixels is None:
+            megapixels = 2.0
+        if target_width is None:
+            target_width = 1920
+        if target_height is None:
+            target_height = 1080
+        if resize_condition is None:
+            resize_condition = "always"
+        if method is None:
+            method = "lanczos"
+        if snap is None:
+            snap = False
+        if multiple_of is None:
+            multiple_of = 8
+        if crop is None:
+            crop = False
+        if crop_ratio is None:
+            crop_ratio = "16:9"
+        if crop_orientation is None:
+            crop_orientation = "auto"
+        if crop_position is None:
+            crop_position = "center"
+        if crop_offset_x is None:
+            crop_offset_x = 0
+        if crop_offset_y is None:
+            crop_offset_y = 0
+        if crop_seed is None:
+            crop_seed = 0
 
         hidden = getattr(cls, "hidden", None)
         uid = getattr(hidden, "unique_id", None) if hidden is not None else None
@@ -1031,7 +1049,7 @@ def register_routes():
                     {"ok": False, "error": "Nothing cached yet – run the graph once, then adjust."})
             try:
                 return web.json_response(_preview(data, cached))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return json_error(f"{type(exc).__name__}: {exc}")
-    except Exception as e:  # noqa: BLE001 - without a server (unit tests) no route
+    except Exception as e:  # without a server (unit tests) no route
         logging.getLogger(__name__).warning("[MM Nodepack] routes not registered (%s): %s", type(e).__name__, e)

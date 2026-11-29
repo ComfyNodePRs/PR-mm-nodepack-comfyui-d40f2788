@@ -41,15 +41,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from io import BytesIO, StringIO
 from urllib.parse import urlsplit
 
-import requests
-from io import BytesIO, StringIO
-
 import numpy as np
-from PIL import Image
-
+import requests
 from comfy_api.latest import io
+from PIL import Image
 
 from .common import CATEGORY, get_folder_paths, is_local_request, json_error, policy_active
 
@@ -436,7 +434,7 @@ def _bounded_text(resp, limit: int) -> str:
                 break
             chunks.append(chunk)
         return b"".join(chunks).decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 -- closed/already-consumed body: nothing to show
+    except Exception:  # closed/already-consumed body: nothing to show
         return ""
 
 
@@ -446,7 +444,7 @@ def _redacted_host(url: str) -> str:
         netloc = urlsplit(_normalize_url(url)).netloc or ""
         netloc = netloc.split("@")[-1]
         return netloc or "unknown host"
-    except Exception:  # noqa: BLE001 -- never leak the raw url on a parse error
+    except Exception:  # never leak the raw url on a parse error
         return "unknown host"
 
 
@@ -503,7 +501,7 @@ def _load_profiles():
         if not isinstance(raw, list):
             raise ValueError("'profiles' must be a list")
         profiles = [_validate_profile(e) for e in raw]
-    except Exception as exc:  # noqa: BLE001 -- redacted: no file path in the message
+    except Exception as exc:  # redacted: no file path in the message
         return None, f"the LLM profile file is invalid ({type(exc).__name__}) -- contact the operator"
     _profile_cache.update(path=path, mtime=mtime, profiles=profiles)
     return profiles, None
@@ -992,7 +990,8 @@ def _gguf_meta(path: str, wanted: tuple) -> dict:
 
         if f.read(4) != b"GGUF":
             raise ValueError("not a GGUF file")
-        rd("<I"); rd("<Q")
+        rd("<I")
+        rd("<Q")
         for _ in range(rd("<Q")):
             key, t = rstr(), rd("<I")
             v = value(t)
@@ -1327,7 +1326,6 @@ class MMLLMMultitool(io.ComfyNode):
                 buf = BytesIO()
                 img.save(buf, format="JPEG", quality=92)
                 img_b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-            img_b64 = img_b64_list[0] if img_b64_list else None
             if backend == "ollama":
                 # Ollama: images as separate base64 array
                 user_content = user_prompt
@@ -1340,7 +1338,6 @@ class MMLLMMultitool(io.ComfyNode):
                     })
         else:
             user_content = user_prompt
-            img_b64 = None
 
         # 4 -- Build payload
         if backend == "ollama":
@@ -1407,7 +1404,8 @@ class MMLLMMultitool(io.ComfyNode):
 
             if enable_thinking and reasoning_effort != "none":
                 payload["reasoning_effort"] = reasoning_effort
-            if seed != -1:               payload["seed"]             = seed
+            if seed != -1:
+                payload["seed"] = seed
 
             # extra_body wins over everything above
             payload.update(extra)
@@ -1502,7 +1500,7 @@ class MMLLMMultitool(io.ComfyNode):
                 text = _bounded_text(r, 4096) if cap is not None else r.text
                 try:
                     r.close()    # streamed body never consumed: free the connection
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 code   = r.status_code
                 if code == 503 and attempt < max_retries:    # model still (re)loading
@@ -1554,6 +1552,7 @@ NODE_LIST = [MMLLMMultitool]
 def register_routes():
     try:
         import asyncio
+
         from aiohttp import web
         from server import PromptServer
 
@@ -1568,7 +1567,7 @@ def register_routes():
             forced = not is_local_request(request.remote)
             try:
                 body = await request.json(content_type=None)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return json_error("unload body must be a JSON object")
             if not isinstance(body, dict):
                 return json_error("unload body must be a JSON object")
@@ -1595,8 +1594,8 @@ def register_routes():
                                               api_key_env=api_key_env,
                                               local_ok=local_ok, remote_ok=remote_ok,
                                               cap=cap))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return json_error(f"{type(exc).__name__}: {exc}")
             return web.json_response({"ok": True, "unloaded": done, "message": msg})
-    except Exception as e:  # noqa: BLE001 - without a server (unit tests) no route
+    except Exception as e:  # without a server (unit tests) no route
         logging.getLogger(__name__).warning("[MM Nodepack] routes not registered (%s): %s", type(e).__name__, e)

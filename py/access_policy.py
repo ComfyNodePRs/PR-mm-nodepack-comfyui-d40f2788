@@ -47,7 +47,7 @@ def shared_server() -> bool:
         # unrecognized value: fall back to the --listen setting
     try:
         from comfy.cli_args import args
-    except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests): private
+    except Exception:  # no ComfyUI runtime (unit tests): private
         return False
     listen = str(getattr(args, "listen", "") or "")
     entries = [e.strip() for e in listen.split(",") if e.strip()]
