@@ -26,45 +26,46 @@ sys.path.insert(0, REPO_ROOT)
 # sys.path, so make conftest_helpers importable explicitly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PIL import Image, PngImagePlugin  # noqa: E402
+from conftest_helpers import FolderPathsStub, make_folder_paths_stub
+from PIL import Image, PngImagePlugin
 
-from py import common as py_common  # noqa: E402
-from py import paths as py_paths  # noqa: E402
-from py.access_policy import shared_server  # noqa: E402
-from py.common import (  # noqa: E402
+from py import common as py_common
+from py import paths as py_paths
+from py.access_policy import shared_server
+from py.common import (
     IMAGE_EXTS,
-    LRUCache,
     AccessDeniedError,
+    LRUCache,
     authorize,
-    create_exclusive,
     list_folder_images,
     load_image_file,
-    open_verified,
     preview_view_entry,
     save_tensor,
     view_entry,
 )
-from py.paths import (  # noqa: E402
+from py.paths import (
+    SAVE_DIR_CUSTOM,
+    SAVE_DIR_LOAD,
+    SAVE_DIR_OUTPUT,
     NoSourceError,
     find_origin,
     find_origin_files,
     last_dir_file,
+    legacy_save_settings,
     load_last_dir,
     next_target,
-    pick_position,
     resolve_folder_image,
     resolve_save_target,
     resolve_source_like,
     resolve_targets,
-    save_dir,
     save_last_dir,
+    source_save_dir,
 )
-from conftest_helpers import FolderPathsStub, make_folder_paths_stub  # noqa: E402
 
 try:
-    from py import image_io  # noqa: E402
+    from py import image_io
     COMFY_AVAILABLE = True
-except Exception:  # noqa: BLE001 – plain venv without ComfyUI's site-packages
+except Exception:
     image_io = None
     COMFY_AVAILABLE = False
 
@@ -90,23 +91,53 @@ def test_next_target_default_and_free_number(tmp_path):
     assert t2 == os.path.join(str(tmp_path), "haus_2.png"), f"next free number -> {os.path.basename(t2)}"
 
 
-def test_next_target_suffix_without_hash(tmp_path):
+def test_next_target_prefix_without_hash(tmp_path):
     src = _png(tmp_path / "haus.png")
-    t3 = next_target(src, suffix="_edit")
-    assert t3 == os.path.join(str(tmp_path), "haus_edit.png"), f"suffix _edit -> {os.path.basename(t3)}"
+    t3 = next_target(src, prefix="%source%_edit")
+    assert t3 == os.path.join(str(tmp_path), "haus_edit.png"), f"prefix _edit -> {os.path.basename(t3)}"
     open(t3, "wb").close()
-    t4 = next_target(src, suffix="_edit")
+    t4 = next_target(src, prefix="%source%_edit")
     assert t4 == os.path.join(str(tmp_path), "haus_edit_2.png"), f"existing _edit -> {os.path.basename(t4)}"
 
 
-def test_next_target_save_as(tmp_path):
+def test_next_target_prefix_names(tmp_path):
     src = _png(tmp_path / "haus.png")
-    assert next_target(src, save_as="neu") == os.path.join(str(tmp_path), "neu.png"), "save_as neu"
-    assert next_target(src, save_as=os.path.join("sub", "x.jpg")) == os.path.join(str(tmp_path), "sub", "x.jpg"), "save_as sub/x.jpg"
-    absa = os.path.join(str(tmp_path), "abs.png")
-    assert next_target(src, save_as=absa) == absa, "absolute save_as used as-is"
-    open(absa, "wb").close()
-    assert next_target(src, save_as=absa) == os.path.join(str(tmp_path), "abs_2.png"), "existing absolute save_as"
+    assert next_target(src, prefix="neu") == os.path.join(str(tmp_path), "neu.png"), "plain name in the source folder"
+    assert next_target(src, prefix=os.path.join("sub", "x.jpg")) == os.path.join(str(tmp_path), "sub", "x.jpg"), "subfolder name with its own extension"
+    # an absolute prefix is refused: the folder is chosen with save_dir, not the prefix
+    with pytest.raises(ValueError, match="set the folder with save_dir"):
+        next_target(src, prefix=os.path.join(str(tmp_path), "abs.png"))
+
+
+def test_next_target_prefix_grammar(tmp_path):
+    src = _png(tmp_path / "haus.png")
+    # empty prefix = the default "%source%_#"
+    assert next_target(src, "") == os.path.join(str(tmp_path), "haus_1.png"), "empty prefix -> default"
+    # an image extension in the prefix wins over the format widget
+    assert next_target(src, prefix="%source%_r.jpg", fmt="png") == os.path.join(str(tmp_path), "haus_r.jpg"), "prefix ext beats fmt"
+    # surrounding quotes are ignored
+    assert next_target(src, prefix='"%source%_q"') == os.path.join(str(tmp_path), "haus_q.png"), "quotes stripped"
+    # an absolute prefix (even with a foreign extension) is refused
+    with pytest.raises(ValueError):
+        next_target(src, prefix=os.path.join(str(tmp_path), "photo.txt"))
+
+
+def test_next_target_prefix_escape_and_abs_folder(tmp_path):
+    src = _png(tmp_path / "haus.png")
+    # a relative ".." cannot escape the source folder: the target is refused
+    with pytest.raises(ValueError, match="set the folder with save_dir"):
+        next_target(src, prefix=os.path.join("..", "evil.png"))
+    # an absolute folder is refused too (set it with save_dir instead)
+    box = os.path.join(str(tmp_path), "box")
+    os.makedirs(box)
+    with pytest.raises(ValueError):
+        next_target(src, prefix=box)
+    with pytest.raises(ValueError):
+        next_target(src, prefix=box + os.sep)
+    # a prefix that names the folder itself would land as a sibling "<folder>.png"
+    for pfx in (".", "./", "sub/.."):
+        with pytest.raises(ValueError, match="set the folder with save_dir"):
+            next_target(src, prefix=pfx)
 
 
 def test_next_target_format(tmp_path):
@@ -126,17 +157,17 @@ def test_next_target_errors(tmp_path):
 
 
 def test_unified_target_resolver_parity(tmp_path):
-    # single (str API) and batch (dict API) must agree on the same (base, ext)
+    # single (str API) and batch (list API) must agree on the same (base, ext)
     src = _png(tmp_path / "haus.png")
-    source = {"path": os.path.abspath(src), "name": "haus"}
-    assert resolve_targets([object()], source, "_#", "", "same as source")[0] == next_target(src)
-    assert resolve_targets([object()], source, "", "neu", "jpg")[0] == next_target(src, suffix="", save_as="neu", fmt="jpg")
+    source = os.path.abspath(src)
+    assert resolve_targets([object()], source, "%source%_#", "same as source")[0] == next_target(src)
+    assert resolve_targets([object()], source, "neu", "jpg")[0] == next_target(src, prefix="neu", fmt="jpg")
 
 
 def test_unified_target_resolver_batch_numbers(tmp_path):
     src = _png(tmp_path / "haus.png")
-    source = {"path": os.path.abspath(src), "name": "haus"}
-    targets = resolve_targets([0, 0, 0], source, "_#", "", "same as source")
+    source = os.path.abspath(src)
+    targets = resolve_targets([0, 0, 0], source, "%source%_#", "same as source")
     assert targets == [os.path.join(str(tmp_path), n) for n in ("haus_1.png", "haus_2.png", "haus_3.png")], \
         "batch reserves its own running numbers"
     for t in targets:  # none of them exists yet, never overwrites what comes next
@@ -150,13 +181,13 @@ def test_resolve_targets_no_source(tmp_path):
     os.makedirs(os.path.join(outp, "flux"))
     with FolderPathsStub(make_folder_paths_stub(os.path.join(d, "input"), outp, os.path.join(d, "temp"))):
         imgs = [torch.zeros(4, 4, 3)] * 2
-        assert resolve_targets(imgs, None, "_#", "flux/image", "same as source") == \
+        assert resolve_targets(imgs, None, "flux/image_#", "same as source") == \
             [os.path.join(outp, "flux", "image_1.png"), os.path.join(outp, "flux", "image_2.png")], \
-            "no source: save_as as prefix -> output/flux/image_1,_2"
-        assert resolve_targets(imgs[:1], None, "_#", "", "png") == [os.path.join(outp, "preview_1.png")], \
-            "no source, no save_as -> output/preview_1"
-        assert resolve_targets(imgs[:1], None, "_#", "../../x", "png") == [os.path.join(outp, "preview_1.png")], \
-            "no source: no escape from output"
+            "no source: a relative prefix inside the output dir -> output/flux/image_1,_2"
+        assert resolve_targets(imgs[:1], None, "%source%_#", "png") == [os.path.join(outp, "preview_1.png")], \
+            "no source: %source% resolves to preview -> output/preview_1"
+        with pytest.raises(ValueError):
+            resolve_targets(imgs[:1], None, os.path.join("..", "..", "%source%_#"), "png")
 
 
 def test_resolve_source_like(tmp_path):
@@ -185,32 +216,102 @@ def test_resolve_save_target_no_source(tmp_path):
     outp = os.path.join(d, "output")
     os.makedirs(outp)
     with FolderPathsStub(make_folder_paths_stub(os.path.join(d, "input"), outp, os.path.join(d, "temp"))):
-        # no source, no save_as -> output/preview_1.png
-        assert resolve_save_target("", "_#", "", "same as source") == os.path.join(outp, "preview_1.png")
+        # no source, default prefix -> output/preview_1.png
+        assert resolve_save_target("", "%source%_#", "same as source") == os.path.join(outp, "preview_1.png")
         open(os.path.join(outp, "preview_1.png"), "wb").close()
-        assert resolve_save_target("", "_#", "", "same as source") == os.path.join(outp, "preview_2.png"), \
+        assert resolve_save_target("", "%source%_#", "same as source") == os.path.join(outp, "preview_2.png"), \
             "no source: never overwrites preview_1"
-        # no source, relative save_as -> a prefix inside the output dir (no escape)
-        assert resolve_save_target("", "_#", "flux/image", "png") == os.path.join(outp, "flux", "image_1.png")
-        # no source, absolute save_as with an image extension -> used as-is
-        absa = os.path.join(d, "abs.png")
-        assert resolve_save_target("", "", absa, "same as source") == absa
-        open(absa, "wb").close()
-        assert resolve_save_target("", "", absa, "same as source") == os.path.join(d, "abs_2.png"), \
-            "absolute save_as never overwrites"
-        # absolute save_as with a foreign extension keeps it and appends the target ext
-        absx = os.path.join(d, "photo.txt")
-        assert resolve_save_target("", "", absx, "same as source") == os.path.join(d, "photo.txt.png")
-        assert resolve_save_target("", "", absx, "jpg") == os.path.join(d, "photo.txt.jpg")
+        # no source, relative prefix -> inside the output dir
+        assert resolve_save_target("", "flux/image_#", "png") == os.path.join(outp, "flux", "image_1.png")
+        # no source, a prefix that escapes the output dir is refused
+        with pytest.raises(ValueError):
+            resolve_save_target("", os.path.join("..", "%source%_#"), "png")
+        # no source, absolute prefixes are refused (the folder is chosen with save_dir)
+        with pytest.raises(ValueError):
+            resolve_save_target("", os.path.join(d, "abs.png"), "same as source")
+        with pytest.raises(ValueError):
+            resolve_save_target("", os.path.join(d, "photo.txt"), "jpg")
+
+
+def test_resolve_save_target_save_dir_modes(tmp_path):
+    """Every save_dir mode (the folder the prefix is relative to) + the
+    custom_folder validation errors (never a silent fallback)."""
+    d = str(tmp_path)
+    inp, outp = os.path.join(d, "input"), os.path.join(d, "output")
+    os.makedirs(inp)
+    os.makedirs(outp)
+    src = _png(tmp_path / "own.png")   # a file outside the ComfyUI tree
+    with FolderPathsStub(make_folder_paths_stub(inp, outp, os.path.join(d, "temp"))):
+        # "load image folder": next to the source (the default)
+        assert resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_LOAD) == \
+            os.path.join(str(tmp_path), "own_1.png")
+        # "output folder": the output dir, the source only feeds %source%
+        assert resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_OUTPUT) == os.path.join(outp, "own_1.png")
+        # no source: "load image folder" falls back to the output dir
+        assert resolve_save_target("", "%source%_#", "png", save_dir=SAVE_DIR_LOAD) == os.path.join(outp, "preview_1.png")
+        open(os.path.join(outp, "preview_1.png"), "wb").close()
+        assert resolve_save_target("", "%source%_#", "png", save_dir=SAVE_DIR_OUTPUT) == os.path.join(outp, "preview_2.png"), \
+            "the output-folder mode takes the next free number, too"
+        # no source + custom folder: the custom folder still applies – the
+        # output-dir fallback is the "load image folder" mode's alone
+        nsrc = os.path.join(d, "nsrc")
+        os.makedirs(nsrc)
+        assert resolve_save_target("", "cv_#", "png", save_dir=SAVE_DIR_CUSTOM, custom_folder=nsrc) == \
+            os.path.join(nsrc, "cv_1.png")
+        # custom folder: absolute, existing -> inside it
+        box = os.path.join(d, "renders")
+        os.makedirs(box)
+        assert resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_CUSTOM, custom_folder=box) == \
+            os.path.join(box, "own_1.png")
+        # custom folder: relative -> inside the output dir, created when missing
+        assert resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_CUSTOM, custom_folder="v2") == \
+            os.path.join(outp, "v2", "own_1.png")
+        assert os.path.isdir(os.path.join(outp, "v2")), "the relative custom folder is created"
+        assert resolve_save_target(src, "sub/x_#", "png", save_dir=SAVE_DIR_CUSTOM,
+                                   custom_folder=os.path.join("v2", "deep")) == \
+            os.path.join(outp, "v2", "deep", "sub", "x_1.png"), "prefix subfolders render inside the custom folder"
+        # custom folder: empty -> error
+        with pytest.raises(ValueError, match="custom folder"):
+            resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_CUSTOM, custom_folder="")
+        # custom folder: absolute but missing -> error
+        with pytest.raises(ValueError, match="not found"):
+            resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_CUSTOM,
+                                custom_folder=os.path.join(d, "missing"))
+        # custom folder: escaping the output dir -> error
+        with pytest.raises(ValueError, match="outside output"):
+            resolve_save_target(src, "%source%_#", "png", save_dir=SAVE_DIR_CUSTOM,
+                                custom_folder=os.path.join("..", "sneaky"))
+        # an absolute prefix is refused no matter which folder is chosen
+        with pytest.raises(ValueError):
+            resolve_save_target(src, os.path.join(d, "abs.png"), "png", save_dir=SAVE_DIR_CUSTOM, custom_folder=box)
 
 
 def test_resolve_save_target_with_source(tmp_path):
     src = _png(tmp_path / "haus.png")
-    assert resolve_save_target(src, "_#", "", "same as source") == next_target(src), \
+    assert resolve_save_target(src, "%source%_#", "same as source") == next_target(src), \
         "with a source: identical to next_target"
-    assert resolve_save_target(src, "_#", "neu", "jpg") == next_target(src, suffix="_#", save_as="neu", fmt="jpg")
+    assert resolve_save_target(src, "neu", "jpg") == next_target(src, prefix="neu", fmt="jpg")
     with pytest.raises(ValueError):
-        resolve_save_target(str(tmp_path / "missing.png"), "_#", "", "same as source")
+        resolve_save_target(str(tmp_path / "missing.png"), "%source%_#", "same as source")
+
+
+def test_legacy_save_settings():
+    # the four mapping cases (same rule as web/lib/mm_prefix.mjs)
+    # empty save_as: load image folder + %source% + suffix
+    assert legacy_save_settings("_#", "") == (SAVE_DIR_LOAD, "", "%source%_#")
+    assert legacy_save_settings("_edit", "") == (SAVE_DIR_LOAD, "", "%source%_edit")
+    assert legacy_save_settings("", "") == (SAVE_DIR_LOAD, "", "%source%")
+    # relative save_as: load image folder + save_as as prefix
+    assert legacy_save_settings("_#", "neu") == (SAVE_DIR_LOAD, "", "neu"), "relative save_as stays a name"
+    assert legacy_save_settings("_#", os.path.join("sub", "render")) == (SAVE_DIR_LOAD, "", os.path.join("sub", "render"))
+    # absolute save_as naming a folder (trailing slash): custom folder + default prefix
+    assert legacy_save_settings("_#", "C:/out/") == (SAVE_DIR_CUSTOM, "C:/out", "%source%_#")
+    # absolute save_as naming a file: custom folder = dirname, prefix = basename
+    sd, cf, pfx = legacy_save_settings("_#", "C:/out/render.jpg")
+    assert sd == SAVE_DIR_CUSTOM and pfx == "render.jpg"
+    assert os.path.normpath(cf) == os.path.normpath("C:/out"), f"custom folder = dirname: {cf}"
+    # surrounding quotes are stripped
+    assert legacy_save_settings('  "_x"  ', "") == (SAVE_DIR_LOAD, "", "%source%_x")
 
 
 # ---------------------------------------------------------------------------
@@ -225,16 +326,17 @@ def test_save_dir_upload_and_originals(tmp_path):
     os.makedirs(os.path.join(outp, "Other"))
     up = _png(os.path.join(inp, "pasted", "up.png"), (4, 4))
     own = _png(os.path.join(d, "haus.png"))
+    assert py_paths.save_dir is py_paths.source_save_dir, "save_dir stays a backwards-compatible alias"
     with FolderPathsStub(make_folder_paths_stub(inp, outp, os.path.join(d, "temp"))):
-        assert save_dir(up) == os.path.join(outp, "pasted"), "save_dir: upload -> output/pasted"
+        assert source_save_dir(up) == os.path.join(outp, "pasted"), "save folder: upload -> output/pasted"
         assert next_target(up) == os.path.join(outp, "pasted", "up_1.png"), "next_target: upload -> output"
-        assert save_dir(own) == os.path.abspath(d), "save_dir: own folder stays"
+        assert source_save_dir(own) == os.path.abspath(d), "save folder: own folder stays"
         # upload whose original lies in the output tree -> save next to the original (same content wins)
         _png(os.path.join(inp, "orig.png"), (4, 4), (1, 2, 3))
         _png(os.path.join(outp, "Moods", "orig.png"), (4, 4), (1, 2, 3))
         _png(os.path.join(outp, "Other", "orig.png"), (4, 4), (9, 9, 9))
-        assert save_dir(os.path.join(inp, "orig.png")) == os.path.join(outp, "Moods"), \
-            "save_dir: upload -> folder of the original (content match)"
+        assert source_save_dir(os.path.join(inp, "orig.png")) == os.path.join(outp, "Moods"), \
+            "save folder: upload -> folder of the original (content match)"
 
 
 def test_find_origin_uses_lru_cache(tmp_path):
@@ -338,7 +440,7 @@ def test_preview_view_entry_concurrent_threads(tmp_path):
     def call():
         try:
             results.append(preview_view_entry(src))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             errors.append(e)
 
     with FolderPathsStub(make_folder_paths_stub(inp2, outp2, tmp2)):
@@ -420,7 +522,7 @@ def test_lru_cache_thread_safe():
                         del c[k]
                     except KeyError:
                         pass  # expected: the key is absent or was just deleted
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 errors.append(e)
                 return
             n += 1
@@ -516,7 +618,7 @@ def test_save_last_dir_concurrent_threads(tmp_path):
         for i in range(20):
             try:
                 save_last_dir(os.path.join(d, f"dir_{tid}_{i}"), modes[i % 3])
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 errors.append(e)
 
     with FolderPathsStub(make_folder_paths_stub(os.path.join(d, "in"), os.path.join(d, "out"), temp_dir)):
@@ -686,9 +788,19 @@ def test_schemas():
         "_output_slot_linked: wrong slot stays False"
     preview = image_io.MMPreviewSave.define_schema()
     preview_inputs = [i.id for i in preview.inputs]
-    # exact set: no legacy 'sync' and no workflow-embedding toggle (PNG always embeds)
-    assert preview_inputs == ["images", "auto_save", "auto_send", "source", "suffix", "save_as", "format", "quality"], \
-        f"preview schema must expose exactly these 8 inputs in this order: {preview_inputs}"
+    # exact set: no legacy 'sync' and no workflow-embedding toggle (PNG always embeds);
+    # save_dir + custom_folder chose the folder, one filename_prefix names the file
+    assert preview_inputs == ["images", "auto_save", "auto_send", "save_dir", "source", "custom_folder",
+                              "filename_prefix", "format", "quality"], \
+        f"preview schema must expose exactly these 9 inputs in this order: {preview_inputs}"
+    sd = next(i for i in preview.inputs if i.id == "save_dir")
+    assert getattr(sd, "options", None) == ["load image folder", "output folder", "custom folder"], \
+        f"save_dir options: {getattr(sd, 'options', None)}"
+    assert getattr(sd, "default", None) == "load image folder", "save_dir default is the loader's source folder"
+    cf = next(i for i in preview.inputs if i.id == "custom_folder")
+    assert getattr(cf, "default", None) == "", "custom_folder default is empty"
+    fp = next(i for i in preview.inputs if i.id == "filename_prefix")
+    assert getattr(fp, "default", None) == "%source%_#", "filename_prefix default is %source%_#"
     assert preview.display_name == "Preview & Save MM" and preview.category == "MM Nodepack"
     assert preview.node_id == "MMPreviewSave", "preview node_id is MMPreviewSave"
 
@@ -871,7 +983,7 @@ def test_validate_inputs_modes(tmp_path):
 
 def test_win_dialog_script_empty_name_guard():
     from py import dialog
-    lines = [l.strip() for l in dialog._WIN_DIALOG_SCRIPT.splitlines()]
+    lines = [line.strip() for line in dialog._WIN_DIALOG_SCRIPT.splitlines()]
     i = lines.index("first = os.path.basename(name)")
     assert lines[i + 1] == "if first and start_dir and os.path.isdir(start_dir):", \
         f"lpstrFile start_dir join must be guarded by a non-empty name: {lines[i + 1]}"
@@ -884,6 +996,7 @@ def test_dialog_macos_start_dir(monkeypatch, tmp_path):
     that folder exists: a nonexistent start dir (e.g. a remembered folder that
     disappeared) must not produce a broken 'default location' anchor."""
     import subprocess as _subprocess
+
     from py import dialog
 
     calls = []
@@ -1134,6 +1247,11 @@ def test_route_restricted_rejected_never_touches_disk(tmp_path, monkeypatch):
         assert st == 403 and p["ok"] is False, f"restricted folder outside the roots -> 403: {st} {p}"
         st, p = image_io.handle_target({"path": outside}, restricted=True)
         assert st == 403 and p["ok"] is False, f"restricted target outside the roots -> 403: {st} {p}"
+        # a custom folder outside the write roots is refused too (the folder itself
+        # is write-authorized before the number pick)
+        st, p = image_io.handle_target({"path": evil, "save_dir": "custom folder",
+                                        "custom_folder": outside_dir, "filename_prefix": "x_#"}, restricted=True)
+        assert st == 403 and p["ok"] is False, f"restricted target into an outside custom folder -> 403: {st} {p}"
         st, p = image_io.handle_save({"type": "temp", "filename": "prev.png", "source": outside}, restricted=True)
         assert st == 403 and p["ok"] is False, f"restricted save from an outside source -> 403: {st} {p}"
         st, p = image_io.handle_resolve({"image": "evil.png"}, restricted=True)
@@ -1165,6 +1283,81 @@ def test_route_restricted_allowed_flows(tmp_path, monkeypatch):
         st, p = image_io.handle_target({"path": own}, restricted=False)
         assert st == 200 and p["ok"] is True, f"trusted local target next to an outside source -> 200: {st} {p}"
         assert os.path.dirname(p["target"]) == os.path.abspath(d)
+
+
+def test_route_target_prefix_legacy_and_source(tmp_path, monkeypatch):
+    """filename_prefix drives the target (always relative to the save_dir
+    folder); the response reports the resolved source ("" = no loader) and a
+    note ("no loader → output folder"). Legacy suffix/save_as payloads are
+    mapped onto the same settings (legacy_save_settings)."""
+    d, inp, outp, temp = _route_dirs(tmp_path, monkeypatch)
+    own = _png(os.path.join(d, "own.png"), (4, 4))
+    _png(os.path.join(temp, "prev.png"), (4, 4))
+    with FolderPathsStub(make_folder_paths_stub(inp, outp, temp)):
+        # filename_prefix wins and the resolved source is reported
+        st, p = image_io.handle_target({"path": own, "filename_prefix": "%source%_r", "format": "png"})
+        assert st == 200 and p["ok"] is True, f"target with filename_prefix -> 200: {st} {p}"
+        assert p["source"] == os.path.abspath(own), "the response carries the resolved source"
+        assert p["target"] == os.path.join(d, "own_r.png"), f"prefix %source%_r -> {p['target']}"
+        assert p["note"] == "", "no note while a loader is present"
+        # legacy keys: relative save_as wins, then the suffix alone
+        st, p = image_io.handle_target({"path": own, "suffix": "_l", "save_as": "legacy"})
+        assert st == 200 and p["target"] == os.path.join(d, "legacy.png"), f"legacy save_as wins: {p}"
+        st, p = image_io.handle_target({"path": own, "suffix": "_l"})
+        assert st == 200 and p["target"] == os.path.join(d, "own_l.png"), f"legacy suffix only: {p}"
+        # legacy keys, absolute file save_as -> custom folder (dirname) + basename
+        # (the mapped custom folder must exist, like every custom folder)
+        os.makedirs(os.path.join(outp, "saved"), exist_ok=True)
+        st, p = image_io.handle_target({"path": own, "suffix": "_l", "save_as": os.path.join(outp, "saved", "p.png")})
+        assert st == 200 and p["target"] == os.path.join(outp, "saved", "p.png"), f"legacy absolute save_as: {p}"
+        # legacy keys, absolute dir save_as (trailing slash) -> custom folder + default name
+        st, p = image_io.handle_target({"path": own, "suffix": "_l", "save_as": outp + os.sep})
+        assert st == 200 and p["target"] == os.path.join(outp, "own_1.png"), f"legacy dir save_as: {p}"
+        # no loader in the graph: source "" + the output-dir target (still 200)
+        st, p = image_io.handle_target({"mode": "single", "path": "", "image": "", "filename_prefix": "%source%_#"})
+        assert st == 200 and p["ok"] is True and p["source"] == "", f"source-less target -> 200: {st} {p}"
+        assert os.path.dirname(p["target"]) == outp and p["target"].endswith("preview_1.png"), \
+            f"source-less target lands in the output dir: {p}"
+        assert p["note"] == "no loader → output folder", f"the note explains the fallback: {p}"
+        # save_dir = output folder: %source% still comes from the source
+        st, p = image_io.handle_target({"path": own, "save_dir": "output folder",
+                                        "filename_prefix": "%source%_#", "format": "png"})
+        assert st == 200 and p["target"] == os.path.join(outp, "own_1.png"), f"output-folder target: {p}"
+        assert p["note"] == "", "no note for an explicit output folder"
+        # save_dir = custom folder (absolute, existing)
+        box = os.path.join(outp, "renders")
+        os.makedirs(box)
+        st, p = image_io.handle_target({"path": own, "save_dir": "custom folder", "custom_folder": box,
+                                        "filename_prefix": "x_#", "format": "png"})
+        assert st == 200 and p["target"] == os.path.join(box, "x_1.png"), f"custom-folder target: {p}"
+        # save_dir = custom folder, relative -> inside the output dir (created)
+        st, p = image_io.handle_target({"path": own, "save_dir": "custom folder", "custom_folder": "v2",
+                                        "filename_prefix": "%source%_#", "format": "png"})
+        assert st == 200 and p["target"] == os.path.join(outp, "v2", "own_1.png"), f"relative custom folder: {p}"
+        # custom folder missing/empty -> 400 with the server error text (no silent fallback)
+        st, p = image_io.handle_target({"path": own, "save_dir": "custom folder", "custom_folder": "",
+                                        "filename_prefix": "x_#", "format": "png"})
+        assert st == 400 and "custom folder" in p["error"], f"missing custom folder -> 400: {st} {p}"
+        st, p = image_io.handle_target({"path": own, "save_dir": "custom folder",
+                                        "custom_folder": os.path.join(d, "missing"), "filename_prefix": "x_#", "format": "png"})
+        assert st == 400 and "not found" in p["error"], f"absent custom folder -> 400: {st} {p}"
+        # an absolute prefix is refused (the folder is chosen with save_dir)
+        st, p = image_io.handle_target({"path": own, "filename_prefix": own, "format": "png"})
+        assert st == 400 and "set the folder with save_dir" in p["error"], f"absolute prefix -> 400: {st} {p}"
+        # saves honour the settings too (save_dir, relative and legacy keys included)
+        st, p = image_io.handle_save({"type": "temp", "filename": "prev.png", "source": own,
+                                      "filename_prefix": "%source%_p", "format": "jpg"})
+        assert st == 200 and p["ok"] is True, f"save with filename_prefix -> 200: {st} {p}"
+        assert p["path"] == os.path.join(d, "own_p.jpg"), f"saved per the prefix: {p}"
+        st, p = image_io.handle_save({"type": "temp", "filename": "prev.png", "source": own,
+                                      "suffix": "_s", "save_as": "", "format": "png"})
+        assert st == 200 and p["path"] == os.path.join(d, "own_s.png"), f"legacy-key save: {st} {p}"
+        st, p = image_io.handle_save({"type": "temp", "filename": "prev.png", "source": own,
+                                      "save_dir": "output folder", "filename_prefix": "%source%_c", "format": "png"})
+        assert st == 200 and p["path"] == os.path.join(outp, "own_c.png"), f"save per save_dir: {st} {p}"
+        st, p = image_io.handle_save({"type": "temp", "filename": "prev.png", "source": own,
+                                      "save_dir": "custom folder", "custom_folder": box, "filename_prefix": "y_#", "format": "png"})
+        assert st == 200 and p["path"] == os.path.join(box, "y_1.png"), f"save per the custom folder: {st} {p}"
 
 
 # ---------------------------------------------------------------------------
@@ -1200,7 +1393,7 @@ def test_save_tensor_concurrent_saves_same_target(tmp_path):
     def worker(i):
         try:
             results[i] = save_tensor(arr, target)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             errors.append(e)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]

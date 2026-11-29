@@ -12,8 +12,8 @@ import random
 import threading
 
 from .common import (
-    IMAGE_EXTS,
     _FMT_EXT,
+    IMAGE_EXTS,
     LRUCache,
     _clean,
     _ext_for,
@@ -22,6 +22,13 @@ from .common import (
     get_folder_paths,
     list_folder_images,
 )
+
+# The three values of the MMPreviewSave `save_dir` input: they decide WHERE a
+# save lands (the filename_prefix only decides what it is called in that folder).
+SAVE_DIR_LOAD = "load image folder"
+SAVE_DIR_OUTPUT = "output folder"
+SAVE_DIR_CUSTOM = "custom folder"
+SAVE_DIRS = (SAVE_DIR_LOAD, SAVE_DIR_OUTPUT, SAVE_DIR_CUSTOM)
 
 _ORIGIN_CACHE = LRUCache(64)  # (upload path, mtime, size) -> identical originals in the output tree
 
@@ -98,7 +105,7 @@ def find_origin(src: str, out_dir: str, forced: bool = False):
     return os.path.dirname(f) if f else None
 
 
-def save_dir(src: str, forced: bool = False) -> str:
+def source_save_dir(src: str, forced: bool = False) -> str:
     """Folder for saves of `src`: next to the file – except uploads in ComfyUI/input
     (only a copy of the user's file): those go next to the original in ComfyUI/output when it
     is found there (same name + content), else to ComfyUI/output (same subfolder).
@@ -110,10 +117,15 @@ def save_dir(src: str, forced: bool = False) -> str:
         if os.path.commonpath([inp, os.path.abspath(src)]) == inp:
             out = fp.get_output_directory()
             d = find_origin(src, out, forced=forced) or os.path.normpath(os.path.join(out, os.path.relpath(d, inp)))
-    except Exception:  # noqa: BLE001 – no ComfyUI (unit tests) or other drive
+    except Exception:
         pass
     authorize(d, "write", forced=forced)
     return d
+
+
+# Backwards-compatible alias: the function used to be named save_dir, before
+# the MMPreviewSave `save_dir` input (the save-location switch) took the name.
+save_dir = source_save_dir
 
 
 def resolve_source(image: str, path: str, forced: bool = False) -> str:
@@ -158,60 +170,133 @@ def resolve_folder_image(folder: str, batch_mode: bool = False, index: int = 1, 
     return files[pos], pos, len(files)
 
 
-def _target_base(source, suffix: str, save_as: str, fmt: str, forced: bool = False):
-    """Shared core of next_target() (str source) and resolve_targets() (source dict or None):
+def _default_ext(src, fmt: str) -> str:
+    """Extension for a target whose prefix carries no image extension: the format
+    widget (same as source -> the source image's own extension; without a source
+    .png unless another concrete format is set)."""
+    if src:
+        return _ext_for(src, fmt)
+    return ".png" if fmt == "same as source" else _FMT_EXT.get(fmt, ".png")
+
+
+def resolve_save_folder(source, mode: str, custom_folder: str, forced: bool = False) -> str:
+    """The folder a save lands in, chosen by `mode` (the MMPreviewSave save_dir
+    input; the filename_prefix is ALWAYS relative to the result):
+      - "load image folder": the folder of `source` (uploads resolve to the
+        original's folder or the mirrored output location, see
+        source_save_dir()); without a source: ComfyUI's output dir (this
+        source-less fallback applies to this mode only)
+      - "output folder": ComfyUI's output dir (the source only feeds %source%)
+      - "custom folder": `custom_folder` (quotes stripped) – an absolute path
+        is used as-is and must be an existing folder; a relative path
+        (renders/v2) is inside the output dir (core convention), created when
+        missing, and cannot escape it. An empty, missing or escaping path
+        raises ValueError – there is never a silent fallback.
+    With the policy active (or `forced`) the folder must be a write location
+    (output root)."""
+    out = os.path.abspath(get_folder_paths().get_output_directory())
+    if mode == SAVE_DIR_CUSTOM:
+        cf = _clean(custom_folder)
+        if not cf:
+            raise ValueError("custom folder is missing: pick a folder or switch save_dir")
+        cf = cf.replace("\\", "/")
+        if os.path.isabs(cf):
+            d = os.path.abspath(cf)
+            if not os.path.isdir(d):
+                raise ValueError(f"custom folder not found: {cf}")
+            folder = d
+        else:
+            folder = os.path.abspath(os.path.join(out, cf))
+            try:
+                escapes = os.path.commonpath([out, folder]) != out
+            except ValueError:  # different drive: definitely outside the output dir
+                escapes = True
+            if escapes:
+                raise ValueError(f"custom folder outside output: {cf}")
+            os.makedirs(folder, exist_ok=True)
+    elif mode == SAVE_DIR_OUTPUT or not source:
+        # "output folder" mode – and "load image folder" without a source,
+        # where the output dir is the only folder that exists
+        folder = out
+    else:  # SAVE_DIR_LOAD with a source (routes normalize unknown modes to it)
+        folder = source_save_dir(source, forced=forced)
+    authorize(folder, "write", forced=forced)
+    return folder
+
+
+def prefix_target_base(source, prefix: str, fmt: str, folder: str):
+    """Shared core of next_target(), resolve_save_target() and resolve_targets():
     returns (base, ext) – base = target path without extension, may contain '#'.
 
-    With a source: save_as set -> quotes removed, absolute path used as-is, else relative to
-    the source folder, an image extension in save_as wins (without one the target ext is
-    appended); save_as empty -> <source folder>/<stem><suffix> (the dict source's 'name' wins
-    over the file stem). Without any source: the output dir, save_as like SaveImage's
-    filename_prefix (no escape from the output dir), else stem 'preview'.
-
-    `forced` is passed to save_dir() (upload origin scan + the write-root check).
+    `folder` = the folder the prefix is relative to (see resolve_save_folder);
+    `prefix` (filename_prefix grammar, cf. legacy_save_settings()):
+      - quotes are removed; an empty prefix means the default "%source%_#"
+      - %source% = the source file name without extension ("preview" without a source)
+      - the prefix is ALWAYS relative to `folder`: a file name and optional
+        subfolders (render, v2/render); an absolute prefix or a ".." path that
+        escapes the folder raises ValueError (the folder is chosen with the
+        save_dir input, never with the prefix)
+      - a trailing image extension in the prefix wins over the format widget,
+        otherwise the format decides (see _default_ext)
     """
-    if source is None or (isinstance(source, dict) and not source.get("path")):
-        out_dir = os.path.abspath(get_folder_paths().get_output_directory())
-        stem = _clean(save_as).replace("\\", "/").strip("/") or "preview"
-        base = os.path.abspath(os.path.join(out_dir, stem + (suffix or "")))
-        try:
-            escapes = os.path.commonpath([out_dir, base]) != out_dir
-        except ValueError:  # different drive: the output dir is definitely not the base
-            escapes = True
-        if escapes:  # no escape from the output dir
-            base = os.path.join(out_dir, "preview" + (suffix or ""))
-        ext = ".png" if fmt == "same as source" else _FMT_EXT.get(fmt, ".png")
-        return base, ext
-    if isinstance(source, dict):
-        src = os.path.abspath(str(source["path"]))
-        stem = str(source.get("name") or os.path.splitext(os.path.basename(src))[0])
-    else:
-        src = os.path.abspath(str(source))
-        stem = os.path.splitext(os.path.basename(src))[0]
-    src_dir = save_dir(src, forced=forced)
-    ext = _ext_for(src, fmt)
-    sa = _clean(save_as)
-    if sa:
-        base = os.path.abspath(sa) if os.path.isabs(sa) else os.path.join(src_dir, sa)
-        root, bext = os.path.splitext(base)
-        # an image extension in save_as wins; without one the target ext is appended
-        if bext.lower() in IMAGE_EXTS:
-            ext = bext.lower()
+    pfx = _clean(prefix).replace("\\", "/")
+    if not pfx:
+        pfx = "%source%_#"
+    src = os.path.abspath(str(source)) if source else None
+    stem = os.path.splitext(os.path.basename(src))[0] if src else "preview"
+    pfx = pfx.replace("%source%", stem)
+    if os.path.isabs(pfx):
+        raise ValueError("filename_prefix must be a name, set the folder with save_dir")
+    base = os.path.abspath(os.path.join(folder, pfx))
+    try:
+        # base == folder ("." or "sub/..") would name the folder itself, i.e. a
+        # sibling file "<folder>.png" outside it
+        escapes = os.path.commonpath([folder, base]) != folder or base == folder
+    except ValueError:  # different drive: base is definitely outside the folder
+        escapes = True
+    if escapes:
+        raise ValueError("filename_prefix must be a name, set the folder with save_dir")
+    root, bext = os.path.splitext(base)
+    if bext.lower() in IMAGE_EXTS:
+        ext = bext.lower()
         base = root
     else:
-        base = os.path.join(src_dir, stem + (suffix or ""))
+        ext = _default_ext(src, fmt)
     return base, ext
 
 
-def next_target(source: str, suffix: str = "_#", save_as: str = "", fmt: str = "same as source",
-                forced: bool = False) -> str:
+def legacy_save_settings(suffix: str, save_as: str) -> tuple:
+    """Map a legacy (suffix, save_as) pair onto (save_dir, custom_folder, prefix)
+    – the same rule the browser-side migration applies (web/lib/mm_prefix.mjs,
+    legacySaveSettings; the browser can only detect a folder by a trailing
+    slash, the server additionally recognizes an existing directory):
+      - empty save_as: "load image folder" + "%source%" + suffix
+      - relative save_as: "load image folder" + save_as (a name relative to
+        the source folder, exactly like the old behaviour)
+      - absolute save_as naming a folder (trailing slash or an existing
+        directory): "custom folder" + that folder + the default prefix
+      - absolute save_as naming a file: "custom folder" + its dirname +
+        its basename as prefix
+    """
+    sa = _clean(save_as)
+    if not sa:
+        return (SAVE_DIR_LOAD, "", "%source%" + _clean(suffix))
+    if not os.path.isabs(sa):
+        return (SAVE_DIR_LOAD, "", sa)
+    if sa.endswith(("/", "\\")) or os.path.isdir(sa):
+        return (SAVE_DIR_CUSTOM, sa.rstrip("/\\"), "%source%_#")
+    return (SAVE_DIR_CUSTOM, os.path.dirname(sa), os.path.basename(sa))
+
+
+def next_target(source: str, prefix: str = "%source%_#", fmt: str = "same as source",
+                forced: bool = False, save_dir: str = SAVE_DIR_LOAD,
+                custom_folder: str = "") -> str:
     """Absolute target path for the next saved image. Never overwrites.
 
-    save_as empty: <source folder>/<stem><suffix><ext>; '#' in the suffix = smallest
-    free number (haus_1.png, then haus_2.png); no '#' and the file exists -> _2, _3 ...
-    save_as set: quotes removed; absolute path used as-is, else relative to the source
-    folder; without an image extension the target ext is appended; '#' like above;
-    if the file exists -> _2, _3 ... (never overwrite).
+    `save_dir`/`custom_folder` choose the folder the prefix is relative to
+    (resolve_save_folder); `prefix` follows the filename_prefix grammar of
+    prefix_target_base(): '#' = smallest free number (haus_1.png, then
+    haus_2.png); no '#' and the file exists -> _2, _3 ... (never overwrite).
 
     With the policy active (or `forced`) the target must be a write location
     (output root); the source itself is authorized by the caller (route
@@ -223,53 +308,52 @@ def next_target(source: str, suffix: str = "_#", save_as: str = "", fmt: str = "
     src = os.path.abspath(src)
     if not os.path.isfile(src):
         raise ValueError(f"next_target: source not found: {src}")
-    base, ext = _target_base(src, suffix, save_as, fmt, forced=forced)
+    folder = resolve_save_folder(src, save_dir, custom_folder, forced=forced)
+    base, ext = prefix_target_base(src, prefix, fmt, folder)
     t = os.path.abspath(_pick_free(base, ext))
     authorize(t, "write", forced=forced)
     return t
 
 
-def resolve_save_target(source, suffix, save_as, fmt, forced: bool = False):
-    """Next free save target, also for saves with NO source (e.g. a txt2img preview).
-    With a source: same rules as next_target() (ValueError when the source is missing).
-    Without a source: an absolute save_as is used as-is (an image extension in it wins,
-    a foreign extension is kept and the target ext appended), else the output dir –
-    save_as as a prefix (no escape from it) or stem 'preview'. Never overwrites.
-    With the policy active (or `forced`) the target must be a write location."""
+def resolve_save_target(source, prefix: str, fmt: str, forced: bool = False,
+                        save_dir: str = SAVE_DIR_LOAD, custom_folder: str = ""):
+    """Next free save target, also for saves with NO source (e.g. a txt2img
+    preview). With a source: same rules as next_target() (ValueError when the
+    source is missing). Without a source: %source% resolves to "preview" and
+    the "load image folder" mode falls back to ComfyUI's output dir. The
+    prefix is always relative to the save_dir folder (never absolute, never
+    escaping it). Never overwrites. With the policy active (or `forced`) the
+    target must be a write location (output root)."""
     src = _clean(source)
     if src:
         src = os.path.abspath(src)
         if not os.path.isfile(src):
             raise ValueError(f"source not found: {src}")
-        base, ext = _target_base(src, suffix, save_as, fmt, forced=forced)
     else:
-        sa = _clean(save_as)
-        if sa and os.path.isabs(sa):
-            root, bext = os.path.splitext(os.path.abspath(sa))
-            if bext.lower() in IMAGE_EXTS:
-                ext = bext.lower()
-                base = root
-            else:
-                ext = ".png" if fmt == "same as source" else _FMT_EXT.get(fmt, ".png")
-                base = os.path.abspath(sa)
-        else:  # empty or relative save_as -> the output dir (like _target_base(None, ...))
-            base, ext = _target_base(None, suffix, save_as, fmt)
+        src = None
+    folder = resolve_save_folder(src, save_dir, custom_folder, forced=forced)
+    base, ext = prefix_target_base(src, prefix, fmt, folder)
     t = os.path.abspath(_pick_free(base, ext))
     authorize(t, "write", forced=forced)
     return t
 
 
-def resolve_targets(images, source, suffix, save_as, fmt) -> list:
+def resolve_targets(images, source, prefix: str, fmt: str, forced: bool = False,
+                    save_dir: str = SAVE_DIR_LOAD, custom_folder: str = "") -> list:
     """One target per image in the batch – running numbers (haus_1, haus_2, ...),
     never overwriting. Same rules as next_target, but the batch reserves its own
     numbers (the files do not exist on disk while they are computed).
-    `source` = make_source() dict or None (no source: the output dir).
-    With the policy active every target must be a write location (output root)."""
-    base, ext = _target_base(source, suffix, save_as, fmt)
+    `source` = absolute source path or None (no source: the output dir).
+    `save_dir`/`custom_folder` choose the folder (resolve_save_folder); with the
+    policy active (or `forced`) every target must be a write location (output root)."""
+    src = _clean(source)
+    src = os.path.abspath(src) if src else None
+    folder = resolve_save_folder(src, save_dir, custom_folder, forced=forced)
+    base, ext = prefix_target_base(src, prefix, fmt, folder)
     taken, out = [], []
     for _ in images:
         t = os.path.abspath(_pick_free(base, ext, taken))
-        authorize(t, "write")
+        authorize(t, "write", forced=forced)
         taken.append(t)
         out.append(t)
     return out
@@ -308,7 +392,7 @@ def last_dir_file() -> str:
     repository) when available, else the OS temp dir."""
     try:
         d = get_folder_paths().get_temp_directory()
-    except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests)
+    except Exception:
         import tempfile
         d = tempfile.gettempdir()
     return os.path.join(d, "mm_nodepack_last_dir.json")
@@ -321,11 +405,11 @@ def load_last_dir(mode: str = "open") -> str:
     as empty (the remembered folder resets)."""
     global _corrupt_last_dir_warned
     try:
-        with open(last_dir_file(), "r") as f:
+        with open(last_dir_file()) as f:
             data = json.load(f)
     except FileNotFoundError:
         return ""
-    except Exception as e:  # noqa: BLE001 – file exists but is unreadable or not JSON
+    except Exception as e:
         if not _corrupt_last_dir_warned:
             _corrupt_last_dir_warned = True
             logging.getLogger(__name__).warning(
@@ -353,13 +437,13 @@ def save_last_dir(path: str, mode: str = "open") -> None:
             os.makedirs(os.path.dirname(p), exist_ok=True)
             data = None
             try:
-                with open(p, "r") as f:
+                with open(p) as f:
                     stored = json.load(f)
                 if isinstance(stored, dict) and "dir" in stored:
                     data = {m: stored.get("dir", "") for m in ("open", "save", "folder")}
                 elif isinstance(stored, dict):
                     data = stored
-            except Exception:  # noqa: BLE001 – unreadable/missing file: start fresh
+            except Exception:
                 data = None
             data = data if data is not None else {}
             data[mode] = path
@@ -368,10 +452,10 @@ def save_last_dir(path: str, mode: str = "open") -> None:
                 with open(tmp, "w") as f:
                     json.dump(data, f)
                 os.replace(tmp, p)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 try:
                     os.unlink(tmp)
-                except OSError:  # noqa: BLE001
+                except OSError:
                     pass
-        except Exception:  # noqa: BLE001 – a failed write must never break the dialog
+        except Exception:
             pass

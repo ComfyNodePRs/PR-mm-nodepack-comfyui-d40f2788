@@ -50,7 +50,7 @@ def policy_active() -> bool:
     image_io._restricted), even on a private server."""
     try:
         return bool(shared_server())
-    except Exception:  # noqa: BLE001 – a broken policy module must not break the pack
+    except Exception:  # a broken policy module must not break the pack
         return False
 
 
@@ -59,13 +59,13 @@ def _root_paths(*names) -> list:
     (like 'input', 'output' of folder_paths)."""
     try:
         fp = get_folder_paths()
-    except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests)
+    except Exception:  # no ComfyUI runtime (unit tests)
         return []
     roots = []
     for n in names:
         try:
             p = os.path.realpath(getattr(fp, n)())
-        except Exception:  # noqa: BLE001 – folder not configured
+        except Exception:  # folder not configured
             continue
         if os.path.isdir(p):
             roots.append(p)
@@ -291,7 +291,7 @@ def png_text_chunks(p: str) -> dict:
     try:
         with Image.open(p) as im:
             return {k: v for k, v in (im.info or {}).items() if isinstance(v, str)}
-    except Exception:  # noqa: BLE001 – unreadable file: no metadata to carry over
+    except Exception:  # unreadable file: no metadata to carry over
         return {}
 
 
@@ -327,7 +327,7 @@ def load_image_file(p: str):
 
 def save_tensor(img, target: str, quality: int = 95, pnginfo=None, roots=None, retries: int = 8) -> str:
     """Save one image (H,W,C float 0..1) to `target` (png/jpg/webp by extension).
-    The target folder is created if missing (save_as with a new folder).
+    The target folder is created if missing (a prefix with a new folder).
 
     The file is created exclusively (O_EXCL, never overwrites and never takes
     over a pre-created name or a link planted on it). If another process
@@ -344,13 +344,11 @@ def save_tensor(img, target: str, quality: int = 95, pnginfo=None, roots=None, r
     arr = np.clip(255.0 * img.cpu().numpy(), 0, 255).astype(np.uint8)
     pil = Image.fromarray(arr)
     cand = target
-    last_err = None
     for _ in range(max(1, retries)):
         os.makedirs(os.path.dirname(cand), exist_ok=True)
         try:
             f = create_exclusive(cand, roots=roots)
-        except FileExistsError as e:  # claimed in the race window: next free number
-            last_err = e
+        except FileExistsError:  # claimed in the race window: next free number
             cand = _next_free_conflict(cand, ext)
             continue
         try:
@@ -424,7 +422,7 @@ def view_entry(p: str):
     from it (it falls back to the temp thumbnail branch or to nothing)."""
     try:
         fp = get_folder_paths()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     p = os.path.abspath(p)
     t = os.path.realpath(p)
@@ -449,7 +447,7 @@ def preview_view_entry(p: str):
     try:
         fp = get_folder_paths()
         st = os.stat(p)
-    except Exception:  # noqa: BLE001 – missing file or no folder_paths (unit tests)
+    except Exception:  # missing file or no folder_paths (unit tests)
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
@@ -486,14 +484,14 @@ def preview_view_entry(p: str):
         if tmp is not None:
             try:  # the own temp file is removed on every failure path
                 os.unlink(tmp)
-            except OSError:  # noqa: BLE001
+            except OSError:
                 pass
         return {"filename": fname, "subfolder": "", "type": "temp"}
     except OSError:
         if tmp is not None:
             try:
                 os.unlink(tmp)
-            except OSError:  # noqa: BLE001
+            except OSError:
                 pass
         return None
 
@@ -509,7 +507,7 @@ def _prune_old_previews(tdir: str, prefix: str, keep: str) -> None:
             if name.startswith(prefix) and name != keep and not name.endswith(".tmp"):
                 try:
                     os.unlink(os.path.join(tdir, name))
-                except OSError:  # noqa: BLE001
+                except OSError:
                     pass
-    except OSError:  # noqa: BLE001
+    except OSError:
         pass

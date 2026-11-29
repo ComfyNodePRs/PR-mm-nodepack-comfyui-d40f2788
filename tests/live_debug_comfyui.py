@@ -26,17 +26,14 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from PIL import Image
-
 from _proc_guard import kill_with_parent
-
+from PIL import Image
 
 COMFY_PYTHON = r"D:\ComfyUI_windows_portable\python_embeded\python.exe"
 COMFY_MAIN = r"D:\ComfyUI_windows_portable\ComfyUI\main.py"
@@ -183,13 +180,24 @@ def run_api_tests(base_url, tmpdir):
     assert req_keys[:3] == ["image", "target_mode", "scale_factor"], f"bad input order: {req_keys[:6]}"
     assert up["input"]["required"]["method"][1]["default"] == "lanczos", "method default must be lanczos"
     assert up["input"]["required"]["target_mode"][1]["default"] == "scale_factor"
-    print("  OK: all 4 MM schemas verified (MMUpscaleCrop image-only, lanczos default, exact widget order)")
+
+    _, pv_info = http_json(f"{base_url}/object_info/MMPreviewSave")
+    pv = pv_info["MMPreviewSave"]
+    pv_req = list(pv["input"]["required"].keys())
+    assert pv_req == ["images", "auto_save", "auto_send", "save_dir", "source", "custom_folder",
+                      "filename_prefix", "format", "quality"], f"bad MMPreviewSave input order: {pv_req}"
+    assert pv["input"]["required"]["save_dir"][1]["options"] == ["load image folder", "output folder", "custom folder"], \
+        f"save_dir options: {pv['input']['required']['save_dir']}"
+    assert pv["input"]["required"]["save_dir"][1]["default"] == "load image folder"
+    assert pv["input"]["required"]["custom_folder"][1]["default"] == ""
+    assert pv["input"]["required"]["filename_prefix"][1]["default"] == "%source%_#"
+    print("  OK: all 4 MM schemas verified (MMUpscaleCrop image-only, lanczos default, MMPreviewSave save_dir order + defaults)")
 
     # Create a test folder with 3 distinct gradient images
     src_dir = os.path.join(tmpdir, "src_folder")
     os.makedirs(src_dir, exist_ok=True)
     p1 = make_gradient_png(os.path.join(src_dir, "img_1.png"), 400, 300)
-    p2 = make_gradient_png(os.path.join(src_dir, "img_2.png"), 300, 400)
+    make_gradient_png(os.path.join(src_dir, "img_2.png"), 300, 400)
     p3 = make_gradient_png(os.path.join(src_dir, "img_3.png"), 320, 320)
 
     print("[2/4] Testing MMLoadImage + MMPreviewSave live prompt & HTTP routes...")
@@ -240,9 +248,10 @@ def run_api_tests(base_url, tmpdir):
                 "images": ["2", 0],
                 "auto_save": False,
                 "auto_send": False,
+                "save_dir": "load image folder",
                 "source": "auto",
-                "suffix": "_#",
-                "save_as": "",
+                "custom_folder": "",
+                "filename_prefix": "%source%_#",
                 "format": "same as source",
                 "quality": 95,
             },
@@ -260,29 +269,84 @@ def run_api_tests(base_url, tmpdir):
     code, prev = http_json(f"{base_url}/mm/image/preview", {"mode": "single", "path": p1, "image": "", "folder": "", "batch_mode": False, "index": 1})
     assert code == 200 and prev["ok"] and prev["view"]["type"] == "temp", f"external preview failed: {prev}"
 
-    code, tgt = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "suffix": "_#", "save_as": "", "format": "same as source"})
+    code, tgt = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "filename_prefix": "%source%_#", "format": "same as source"})
     assert code == 200 and tgt["ok"] and tgt["target"].endswith("img_1_1.png"), f"target failed: {tgt}"
+    assert tgt["source"] == os.path.abspath(p1), f"target response must carry the resolved source: {tgt}"
+    # a target WITHOUT any loader in the graph: source "" + output-dir target (still 200)
+    code, t2 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": "", "image": "", "filename_prefix": "%source%_#"})
+    assert code == 200 and t2["ok"] and t2["source"] == "", f"source-less target failed: {code} {t2}"
+    assert os.path.basename(t2["target"]) == "preview_1.png", f"source-less target must land in the output dir: {t2}"
+    assert t2.get("note") == "no loader → output folder", f"the note must explain the loader-less fallback: {t2}"
+    # an explicit output folder does not need the note
+    code, t_out = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": "", "image": "", "save_dir": "output folder", "filename_prefix": "%source%_#"})
+    assert code == 200 and t_out["ok"] and os.path.basename(t_out["target"]) == "preview_1.png", f"output-folder target failed: {code} {t_out}"
+    assert t_out.get("note") == "", f"explicit output folder needs no note: {t_out}"
+
+    # save_dir = custom folder: the prefix renders inside the chosen folder; a missing
+    # folder, and an absolute prefix, are errors (never a silent fallback)
+    custom = os.path.join(tmpdir, "renders")
+    os.makedirs(custom, exist_ok=True)
+    code, tc = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "save_dir": "custom folder",
+                                                          "custom_folder": custom, "filename_prefix": "%source%_#", "format": "same as source"})
+    assert code == 200 and tc["ok"] and os.path.dirname(tc["target"]) == custom and tc["target"].endswith("img_1_1.png"), \
+        f"custom-folder target failed: {code} {tc}"
+    code, tc2 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "save_dir": "custom folder",
+                                                          "custom_folder": os.path.join(tmpdir, "missing"), "filename_prefix": "x_#", "format": "png"})
+    assert code == 400 and "not found" in tc2.get("error", ""), f"absent custom folder must be a 400: {code} {tc2}"
+    code, tc3 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "save_dir": "custom folder",
+                                                          "custom_folder": "", "filename_prefix": "x_#", "format": "png"})
+    assert code == 400 and "custom folder" in tc3.get("error", ""), f"empty custom folder must be a 400: {code} {tc3}"
+    code, tc4 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "filename_prefix": os.path.join(tmpdir, "abs.png"), "format": "png"})
+    assert code == 400 and "set the folder with save_dir" in tc4.get("error", ""), f"absolute prefix must be refused: {code} {tc4}"
 
     # Save WITH source (saves next to p1 as img_1_1.png)
     entry = out3["b_images"][0]
     code, sv = http_json(f"{base_url}/mm/image/save", {
         "filename": entry["filename"], "subfolder": entry.get("subfolder", ""), "type": entry.get("type", "temp"),
-        "source": p1, "suffix": "_#", "save_as": "", "format": "same as source", "quality": 95,
+        "source": p1, "filename_prefix": "%source%_#", "format": "same as source", "quality": 95,
     })
     assert code == 200 and sv["ok"] and os.path.isfile(sv["path"]), f"save with source failed: {sv}"
 
-    # Save WITHOUT source (txt2img case: explicit absolute save_as AND default output/preview_#.png)
+    # Save WITHOUT source, legacy keys (old frontends: suffix/save_as mapped to the prefix)
     abs_out = os.path.join(tmpdir, "txt2img_saved.png")
     code, sv2 = http_json(f"{base_url}/mm/image/save", {
         "filename": entry["filename"], "subfolder": entry.get("subfolder", ""), "type": entry.get("type", "temp"),
         "source": "", "suffix": "_#", "save_as": abs_out, "format": "png", "quality": 95,
     })
-    assert code == 200 and sv2["ok"] and os.path.isfile(sv2["path"]), f"loader-less save_as failed: {sv2}"
+    assert code == 200 and sv2["ok"] and os.path.isfile(sv2["path"]), f"loader-less legacy-key save failed: {sv2}"
+    assert sv2["path"] == abs_out, f"legacy save_as must be used as-is: {sv2}"
+
+    # saves honour save_dir as well (output folder + custom folder)
+    code, sv3 = http_json(f"{base_url}/mm/image/save", {
+        "filename": entry["filename"], "subfolder": entry.get("subfolder", ""), "type": entry.get("type", "temp"),
+        "source": p1, "save_dir": "output folder", "filename_prefix": "%source%_o", "format": "same as source", "quality": 95,
+    })
+    assert code == 200 and sv3["ok"] and os.path.isfile(sv3["path"]), f"save per save_dir=output folder failed: {sv3}"
+    assert os.path.basename(sv3["path"]) == "img_1_o.png" and not sv3["path"].startswith(os.path.dirname(p1)), \
+        f"output-folder save must land in the output dir, not next to the source: {sv3}"
+    code, sv4 = http_json(f"{base_url}/mm/image/save", {
+        "filename": entry["filename"], "subfolder": entry.get("subfolder", ""), "type": entry.get("type", "temp"),
+        "source": p1, "save_dir": "custom folder", "custom_folder": custom, "filename_prefix": "cv_#", "format": "same as source", "quality": 95,
+    })
+    assert code == 200 and sv4["ok"] and os.path.isfile(sv4["path"]), f"save per the custom folder failed: {sv4}"
+    assert os.path.dirname(sv4["path"]) == custom and os.path.basename(sv4["path"]) == "cv_1.png", f"custom-folder save: {sv4}"
+
+    # the four legacy mapping cases through the routes (suffix/save_as -> save_dir + prefix)
+    code, tl1 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "suffix": "_l"})
+    assert code == 200 and tl1["ok"] and tl1["target"].endswith("img_1_l.png"), f"legacy suffix only -> load folder + %source%_l: {code} {tl1}"
+    code, tl2 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "suffix": "", "save_as": "relname"})
+    assert code == 200 and tl2["ok"] and tl2["target"].endswith("relname.png"), f"legacy relative save_as -> load folder + name: {code} {tl2}"
+    code, tl3 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "suffix": "", "save_as": custom + os.sep})
+    assert code == 200 and os.path.dirname(tl3["target"]) == custom and tl3["target"].endswith("img_1_1.png"), \
+        f"legacy dir save_as (trailing slash) -> custom folder + default name: {code} {tl3}"
+    code, tl4 = http_json(f"{base_url}/mm/image/target", {"mode": "single", "path": p1, "suffix": "", "save_as": os.path.join(custom, "leg.png")})
+    assert code == 200 and os.path.dirname(tl4["target"]) == custom and tl4["target"].endswith("leg.png"), \
+        f"legacy file save_as -> custom folder (dirname) + basename: {code} {tl4}"
 
     # Folder mode test on MMLoadImage (separate clean folder so img_1_1.png saved above does not shift indices)
     batch_dir = os.path.join(tmpdir, "batch_folder")
     os.makedirs(batch_dir, exist_ok=True)
-    b1 = make_gradient_png(os.path.join(batch_dir, "frame_1.png"), 200, 150)
+    make_gradient_png(os.path.join(batch_dir, "frame_1.png"), 200, 150)
     b2 = make_gradient_png(os.path.join(batch_dir, "frame_2.png"), 150, 200)
     folder_prompt = {
         "10": {
@@ -293,7 +357,8 @@ def run_api_tests(base_url, tmpdir):
             "class_type": "MMPreviewSave",
             "inputs": {
                 "images": ["10", 0], "auto_save": False, "auto_send": False,
-                "source": "auto", "suffix": "_#", "save_as": "",
+                "save_dir": "load image folder", "source": "auto", "custom_folder": "",
+                "filename_prefix": "%source%_#",
                 "format": "same as source", "quality": 95,
             },
         },
@@ -352,6 +417,9 @@ def run_playwright_tests(base_url):
             return
         txt = m.text or ""
         low = txt.lower()
+        loc = (m.location or {}).get("url", "") if isinstance(m.location, dict) else ""
+        if "status of 400" in low and "/mm/image/target" in loc:
+            return  # designed refusal of an invalid save setting (checked via the red target line)
         if in_mm_phase[0] or any(k in low for k in ("mm-nodepack", "mm_nodepack", "mm_upscale", "mm_llm", "mm_free_gpu", "mm_logo", "mm_ui", "comparer.mjs")):
             mm_console_errors.append(txt)
 
@@ -360,7 +428,10 @@ def run_playwright_tests(base_url):
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.on("console", on_console)
         page.on("pageerror", lambda e: mm_console_errors.append(str(e)) if in_mm_phase[0] or "mm" in str(e).lower() else None)
-        page.on("response", lambda r: failed_404.append((r.status, r.url)) if r.status >= 400 and ("mm-nodepack" in r.url.lower() or "/mm/" in r.url.lower() or "scripts/" in r.url) else None)
+        # a 400 from /mm/image/target is the designed refusal of an invalid save
+        # setting (e.g. custom folder mode before a folder is picked) and is
+        # checked via the red target line instead
+        page.on("response", lambda r: failed_404.append((r.status, r.url)) if r.status >= 400 and ("mm-nodepack" in r.url.lower() or "/mm/" in r.url.lower() or "scripts/" in r.url) and not (r.status == 400 and "/mm/image/target" in r.url) else None)
 
         page.goto(base_url, wait_until="networkidle", timeout=45000)
         page.wait_for_function("() => window.app && window.app.graph && window.LiteGraph && window.LiteGraph.registered_node_types['MMUpscaleCrop']", timeout=30000)
@@ -588,6 +659,99 @@ def run_playwright_tests(base_url):
             const srcPinned = srcState(pv);
             const srcIds = { ld: ld.id, l2: l2.id };
 
+            // save_dir visibility: custom_folder + its "choose folder" button only
+            // for "custom folder"; the source picker (pinned above) hides when saves
+            // go elsewhere and auto_send is off, and auto_send keeps it visible.
+            const saveState = () => {
+                const vis = (w) => !!w && !w.hidden && w.type !== "hidden";
+                const cf = pv.widgets?.find(w => w.name === "custom_folder");
+                const cfBtn = pv._mmChooseFolderBtn;
+                const combo = (pv.widgets || []).find(w => (w._mmType || w.type) === 'combo' && /^source/.test(String(w.name || "")));
+                return {
+                    saveDir: pv.widgets?.find(w => w.name === "save_dir")?.value ?? null,
+                    custom: vis(cf),
+                    cfBtn: vis(cfBtn),
+                    combo: vis(combo),
+                    autoSend: pv.widgets?.find(w => w.name === "auto_send")?.value,
+                    targetError: !!pv._rtTargetError,
+                };
+            };
+            const saveDefault = saveState();
+            const sdW = pv.widgets.find(w => w.name === "save_dir");
+            const asW = pv.widgets.find(w => w.name === "auto_send");
+            sdW.value = "output folder";
+            sdW.callback?.(sdW.value);
+            await srcWait(700);
+            const saveOutput = saveState();
+            sdW.value = "custom folder";
+            sdW.callback?.(sdW.value);
+            await srcWait(700);
+            const saveCustom = saveState();
+            asW.value = true;
+            asW.callback?.(asW.value);
+            await srcWait(700);
+            const saveCustomAutoSend = saveState();
+            // reset the probe state (the target-line check below runs on pv2 anyway)
+            asW.value = false;
+            asW.callback?.(asW.value);
+            sdW.value = "load image folder";
+            sdW.callback?.(sdW.value);
+            await srcWait(700);
+
+            // MMPreviewSave: older workflows are remapped in the configure override
+            // BEFORE LiteGraph applies them: the 7-value legacy shape
+            // (auto_save, auto_send, source, suffix, save_as, format, quality)
+            // maps suffix/save_as onto save_dir + prefix, the 6-value
+            // filename_prefix-era shape gains save_dir + custom_folder, and
+            // modern 8-value workflows pass through untouched.
+            const pv2 = LG.createNode('MMPreviewSave');
+            app.graph.add(pv2);
+            await tick();
+            const pv2Val = (name) => pv2.widgets?.find(w => w.name === name)?.value ?? null;
+            pv2.configure({ widgets_values: [false, false, "auto", "_edit", "", "jpg", 80] });
+            await tick();
+            const migrated = {
+                auto_save: pv2Val("auto_save"),
+                auto_send: pv2Val("auto_send"),
+                save_dir: pv2Val("save_dir"),
+                source: pv2Val("source"),
+                custom_folder: pv2Val("custom_folder"),
+                filename_prefix: pv2Val("filename_prefix"),
+                format: pv2Val("format"),
+                quality: pv2Val("quality"),
+                hasLegacy: !!(pv2.widgets?.find(w => w.name === "suffix") || pv2.widgets?.find(w => w.name === "save_as")),
+            };
+            // 7 values with an absolute file save_as -> custom folder + basename
+            pv2.configure({ widgets_values: [false, false, "auto", "_#", "C:/e2e/saved/pic.png", "webp", 90] });
+            await tick();
+            const migratedCustom = {
+                save_dir: pv2Val("save_dir"),
+                custom_folder: pv2Val("custom_folder"),
+                filename_prefix: pv2Val("filename_prefix"),
+                format: pv2Val("format"),
+                quality: pv2Val("quality"),
+            };
+            // 6 values (filename_prefix era) -> load image folder + empty custom folder
+            pv2.configure({ widgets_values: [true, false, "auto", "%source%_#", "png", 95] });
+            await tick();
+            const modern = {
+                auto_save: pv2Val("auto_save"),
+                save_dir: pv2Val("save_dir"),
+                custom_folder: pv2Val("custom_folder"),
+                filename_prefix: pv2Val("filename_prefix"),
+                format: pv2Val("format"),
+                quality: pv2Val("quality"),
+            };
+            // the live from/to target line data: with no loader values the route
+            // reports the output-dir target and an empty source ("no loader")
+            pv2._rtRefreshTarget?.();
+            await srcWait(1200);
+            const targetLine = {
+                from: pv2._rtFrom ?? null,
+                target: pv2._rtTarget ?? null,
+                tooltip: pv2.tooltip ?? null,
+            };
+
             return {
                 created, stateDefault, stateCustom, stateRandom, stateBack,
                 stateCropCustom, remembered, hasPreviewLeak,
@@ -595,6 +759,8 @@ def run_playwright_tests(base_url):
                 ldDefaultState, ldFolderState, ldSingleState,
                 hWithImage, ldAfterMin, hAfterSwitch, hBackSingle, minFinal, previewDef, previewMinParity,
                 srcInitial, srcLinked, srcMulti, srcPinned, srcIds,
+                saveDefault, saveOutput, saveCustom, saveCustomAutoSend,
+                migrated, migratedCustom, modern, targetLine,
                 pvInputs: (pv.inputs || []).map(i => i.name),
             };
         }""")
@@ -698,7 +864,51 @@ def run_playwright_tests(base_url):
     assert expected is not None, f"pinned loader label missing from options: {src['options']}"
     assert src["comboValue"] == expected, f"combo must show the pinned loader label: {src}"
 
-    print("  OK: Playwright Chromium checks passed (0 console errors, 0 404s, all foldouts, shrink, mode buttons, no thumbnail crush, localStorage memory, no leaks, source picker rule)")
+    # save_dir visibility: custom_folder + its "choose folder" button only for
+    # "custom folder"; the source picker (pinned in the test above) hides when
+    # saves go elsewhere and auto_send is off, and auto_send keeps it visible.
+    sd = report["saveDefault"]
+    assert sd["saveDir"] == "load image folder" and sd["custom"] is False and sd["cfBtn"] is False, f"default save_dir rows: {sd}"
+    assert sd["combo"] is True, f"pinned source keeps the picker visible in load-image-folder mode: {sd}"
+    so = report["saveOutput"]
+    assert so["saveDir"] == "output folder" and so["custom"] is False and so["cfBtn"] is False, f"output-folder rows: {so}"
+    assert so["combo"] is False, f"picker must hide for output-folder saves without auto_send: {so}"
+    sc = report["saveCustom"]
+    assert sc["saveDir"] == "custom folder" and sc["custom"] is True and sc["cfBtn"] is True, f"custom-folder rows: {sc}"
+    assert sc["combo"] is False, f"picker must hide for custom-folder saves without auto_send: {sc}"
+    assert sc["targetError"] is True, f"empty custom folder must paint the to: line as an error: {sc}"
+    assert so["targetError"] is False, f"output-folder target must not be an error: {so}"
+    sca = report["saveCustomAutoSend"]
+    assert sca["autoSend"] is True and sca["combo"] is True, f"auto_send keeps the picker visible away from the loader: {sca}"
+    assert sca["custom"] is True and sca["cfBtn"] is True, f"custom rows stay visible with auto_send on: {sca}"
+
+    # MMPreviewSave: older workflows are migrated on load: the 7-value legacy
+    # shape maps suffix/save_as onto save_dir + prefix, the 6-value
+    # filename_prefix shape gains save_dir + custom_folder.
+    mig = report["migrated"]
+    assert mig["auto_save"] is False and mig["auto_send"] is False and mig["source"] == "auto", mig
+    assert mig["save_dir"] == "load image folder" and mig["custom_folder"] in ("", None), f"suffix-only legacy maps to the load folder: {mig}"
+    assert mig["filename_prefix"] == "%source%_edit", f"suffix _edit must migrate to %source%_edit: {mig}"
+    assert mig["format"] == "jpg" and mig["quality"] == 80, f"format/quality must survive the 7-value migration: {mig}"
+    assert mig["hasLegacy"] is False, "legacy suffix/save_as widgets must be gone after migration"
+    mc = report["migratedCustom"]
+    assert mc["save_dir"] == "custom folder", f"absolute save_as must migrate to the custom folder: {mc}"
+    assert mc["custom_folder"] == "C:/e2e/saved", f"custom folder = dirname of the legacy save_as: {mc}"
+    assert mc["filename_prefix"] == "pic.png", f"prefix = basename of the legacy save_as: {mc}"
+    assert mc["format"] == "webp" and mc["quality"] == 90, f"format/quality must survive the custom migration: {mc}"
+    mod = report["modern"]
+    assert mod["auto_save"] is True and mod["save_dir"] == "load image folder" and mod["custom_folder"] in ("", None), \
+        f"6-value shape must gain the load folder + empty custom folder: {mod}"
+    assert mod["filename_prefix"] == "%source%_#" and mod["format"] == "png" and mod["quality"] == 95, \
+        f"6-value workflow values must survive the migration: {mod}"
+    # the live from/to target line: no loader values -> "no loader" from line
+    # + the output-dir target (load-image-folder fallback)
+    tl = report["targetLine"]
+    assert tl["from"] == "no loader", f"source-less target line must report the no-loader fallback: {tl}"
+    assert tl["target"] and tl["target"].endswith("preview_1.png"), f"target line must show the output-dir target: {tl}"
+    assert tl["tooltip"] and "from:" in tl["tooltip"] and "to:" in tl["tooltip"], f"tooltip must carry the from/to lines: {tl}"
+
+    print("  OK: Playwright Chromium checks passed (0 console errors, 0 404s, all foldouts, shrink, mode buttons, no thumbnail crush, localStorage memory, no leaks, source picker rule, save_dir visibility, 7/6-value migration, target line)")
 
 
 def main():

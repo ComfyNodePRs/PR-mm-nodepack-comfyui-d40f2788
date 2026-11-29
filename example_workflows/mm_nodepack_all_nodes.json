@@ -26,7 +26,7 @@
       "id": 2,
       "type": "MMPreviewSave",
       "pos": [440, 100],
-      "size": [340, 460],
+      "size": [340, 500],
       "flags": {},
       "order": 1,
       "mode": 0,
@@ -36,6 +36,7 @@
       "outputs": [
         { "name": "saved", "type": "STRING", "links": null }
       ],
+      "widgets_values": [false, false, "load image folder", "auto", "", "%source%_#", "same as source", 95],
       "properties": { "Node name for S&R": "MMPreviewSave" }
     },
     {

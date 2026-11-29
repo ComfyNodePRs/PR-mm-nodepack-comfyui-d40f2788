@@ -4,10 +4,13 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import {
-  toast, debounce, viewBlob, loadImage, setWidgetVisible, setWidgetObjVisible, setWidgetDim, fitNodeSize,
+  toast, debounce, viewBlob, loadImage, setWidgetVisible, setWidgetObjVisible, setWidgetDim, fitNodeSize, MM_THEME,
 } from "./lib/mm_ui.mjs";
 import { createRefreshChannel } from "./lib/mm_race.mjs";
 import { sourceOptions, sourceShouldShow, sourceValueFromLabel } from "./lib/mm_source.mjs";
+import {
+  DEFAULT_PREFIX, SAVE_DIR_LOAD, legacySaveSettings, migratePreviewSaveValues, shortenMiddle,
+} from "./lib/mm_prefix.mjs";
 
 const SAVE_NODES = new Set(["MMPreviewSave"]);
 const LOADER = "MMLoadImage";
@@ -162,11 +165,14 @@ async function resolveLoader(node) {
 // is not auto, while auto resolution is ambiguous (several Load Image MM nodes
 // could be the source), or while the source input socket is linked (that last
 // one lives in setWidgetObjVisible, which keeps a widget visible if its socket
-// is linked). Rebuilt in the same call: the option list (one label per current
-// loader, plus a "(missing)" entry for a #id that no longer exists) and the
-// selected entry. Callers re-check throttled (>=500 ms, from onDrawForeground),
-// after configure, and on source changes; only actual visibility changes
-// trigger the resize and redraw, so this can never loop.
+// is linked) – and only while the loader still decides something: saves that
+// land in the loader's folder (save_dir = "load image folder") or auto_send,
+// which needs a target loader. Rebuilt in the same call: the option list (one
+// label per current loader, plus a "(missing)" entry for a #id that no longer
+// exists) and the selected entry. Callers re-check throttled (>=500 ms, from
+// onDrawForeground), after configure, and on source/save_dir/auto_send changes;
+// only actual visibility changes trigger the resize and redraw, so this can
+// never loop.
 function updateSourceVisibility(node) {
   const combo = node._mmSourceCombo;
   const sw = node._mmSourceWidget;
@@ -184,7 +190,12 @@ function updateSourceVisibility(node) {
   const sock = (node.inputs || []).find((i) => i.name === "source");
   const strShow = sock?.link != null;   // string widget row: shown while its socket is linked
   const many = (findLoader(node, { ignoreSource: true }).many?.length ?? 0) > 1;
-  const show = sourceShouldShow({ value: sw.value, many });
+  // the picker only matters while the loader decides something: saves landing
+  // in the loader's folder, or auto_send (which needs a target loader). In the
+  // other save_dir modes (and auto_send off) it is hidden again.
+  const saveInLoader = String(node.widgets?.find((w) => w.name === "save_dir")?.value ?? SAVE_DIR_LOAD) === SAVE_DIR_LOAD;
+  const autoSendOn = node.widgets?.find((w) => w.name === "auto_send")?.value === true;
+  const show = sourceShouldShow({ value: sw.value, many }) && (saveInLoader || autoSendOn);
   const key = (show ? "c" : "") + (strShow ? "s" : "");
   if (key === node._mmSourceKey) return;
   node._mmSourceKey = key;
@@ -203,38 +214,87 @@ function updateSourceVisibility(node) {
   node.setDirtyCanvas?.(true, true);
 }
 
+// Visibility of the save_dir-dependent rows (see updateSourceVisibility for
+// the source picker): the custom_folder field and its "choose folder" button
+// only apply for save_dir = "custom folder". Same guard pattern: only actual
+// visibility changes trigger the resize and redraw, so the call is safe
+// anywhere (throttled draw, callbacks, configure).
+function updateSaveVisibility(node) {
+  const cf = node.widgets?.find((w) => w.name === "custom_folder");
+  if (!cf) return;
+  const isCustom = String(node.widgets?.find((w) => w.name === "save_dir")?.value ?? SAVE_DIR_LOAD) === "custom folder";
+  setWidgetObjVisible(node, cf, isCustom);
+  if (node._mmChooseFolderBtn) setWidgetObjVisible(node, node._mmChooseFolderBtn, isCustom);
+  const key = isCustom ? "c" : "";
+  if (key === node._mmSaveKey) return;
+  node._mmSaveKey = key;
+  const before = node._mmSaveRows ?? 0;
+  const after = isCustom ? 2 : 0;   // custom_folder + its "choose folder" button
+  node._mmSaveRows = after;
+  if (after > before) {
+    fitNodeSize(node);
+  } else if (after < before && node.widgets?.some((w) => w.name === "comparer")) {
+    // comparer loaded: min height covers it; without it the saved size is kept
+    fitNodeSize(node, { shrinkHeight: true });
+  }
+  node.setDirtyCanvas?.(true, true);
+}
+
 function addTargetWidget(node) {
-  const setTarget = (t) => {
+  // from: the loader's current source – only for save_dir = "load image
+  // folder" ("" = no loader -> "no loader"); in the other modes only the
+  // to: line is shown. to: the next free target (or the error text). Full
+  // paths go to node.tooltip; the canvas line (drawn in onDrawForeground)
+  // shows the middle-ellipsized form.
+  const setTarget = (t, from, isError = false) => {
     node._rtTarget = t;
+    node._rtFrom = from;
+    node._rtTargetError = Boolean(isError);
     if (node._rtButtons?.[0]) node._rtButtons[0].tooltip = t;
+    const lines = [];
+    if (from != null) lines.push(`from: ${from}`);
+    lines.push(`to: ${t || ""}`);
+    if (!isError && node._rtNoteTarget) lines.push(node._rtNoteTarget);
+    node.tooltip = lines.join("\n");
     node.setDirtyCanvas?.(true, true);  // label line shows the live source #id / note
   };
   // race-safe channel per saver (same guarantees as the compare channel): a
-  // cleared source invalidates the in-flight fetch immediately (revision),
-  // and both the empty-source branch and the fetch error handler write only
-  // when their revision is still current.
+  // changed source invalidates the in-flight fetch immediately (revision),
+  // and the fetch error handler writes only when its revision is still
+  // current. No loader -> the route answers with the output-dir target and
+  // source "" (from: no loader, load-image-folder mode only; the note is
+  // shown in the tooltip).
   const targetChannel = createRefreshChannel({
     delay: 300,
     async fetch() {
       const { node: loader, note } = findLoader(node);
       node._rtSrcNote = note;
       node._rtSrcIdLive = loader ? String(loader.id) : "";
+      const wv = (name, d) => node.widgets?.find((x) => x.name === name)?.value ?? d;
+      const saveDir = String(wv("save_dir", SAVE_DIR_LOAD));
       const body = {
         ...loaderBody(loader),
-        suffix: node.widgets?.find((x) => x.name === "suffix")?.value ?? "_#",
-        save_as: node.widgets?.find((x) => x.name === "save_as")?.value ?? "",
-        format: node.widgets?.find((x) => x.name === "format")?.value ?? "same as source",
+        save_dir: saveDir,
+        custom_folder: String(wv("custom_folder", "")),
+        filename_prefix: wv("filename_prefix", DEFAULT_PREFIX),
+        format: wv("format", "same as source"),
       };
-      if (body.mode === "folder" ? !body.folder : (!body.path && !body.image)) {
-        // no source: the saver falls back to the output dir, stem "preview"
-        return { target: "output/preview_# (no Load Image MM found)" };
-      }
       const j = await (await api.fetchApi("/mm/image/target", { method: "POST", body: JSON.stringify(body) })).json();
-      return { target: j.ok ? j.target : (j.error || "target?") };
+      // a refused target (missing custom folder, absolute prefix, ...) is an
+      // error for the channel, so write() paints the to: line red
+      if (!j.ok) throw new Error(j.error || "target?");
+      const from = saveDir === SAVE_DIR_LOAD ? (String(j.source ?? "") || "no loader") : null;
+      return { target: j.target, from, note: String(j.note ?? "") };
     },
     write(_key, payload) {
-      if (!payload.ok) setTarget(payload.error);   // fetch error (newest revision only)
-      else setTarget(payload.result.target);       // live target or the empty-source state
+      if (!payload.ok) {
+        // fetch error (newest revision only); from: stays only in load-image-folder mode
+        const sd = String(node.widgets?.find((x) => x.name === "save_dir")?.value ?? SAVE_DIR_LOAD);
+        setTarget(payload.error, sd === SAVE_DIR_LOAD ? (node._rtFrom ?? null) : null, true);
+      } else {
+        node._rtNoteTarget = payload.result.note;
+        setTarget(payload.result.target, payload.result.from, false);  // live target
+      }
     },
   });
   node._rtRefreshTarget = () => targetChannel.schedule(node);
@@ -274,7 +334,7 @@ function applyAutoState(node) {
   node.setDirtyCanvas?.(true, true);
 }
 
-function addSaveButtons(node, entry, sourcePath, variant) {
+function addSaveButtons(node, entry, sourcePath, _variant) {
   node._rtRemoveButtons?.();
   const mk = (label) => {
     const b = node.addWidget("button", label, null, () => {});
@@ -283,8 +343,12 @@ function addSaveButtons(node, entry, sourcePath, variant) {
     return b;
   };
   const wv = (name, d) => node.widgets?.find((x) => x.name === name)?.value ?? d;
-  // server side: next free name next to the source (never overwrites); with no
-  // loader in the graph the server saves to saveAs or output/preview_#.png
+  // server side: next free name in the save_dir folder (never overwrites);
+  // with no loader in the graph "load image folder" means the output dir.
+  // `saveAs` (the OS-dialog pick, an absolute path) is the one-off location
+  // exception: it becomes custom folder + file name for this single save.
+  // A bare name (the prompt fallback) stays relative to the configured
+  // save_dir folder.
   const serverSave = async (saveAs, loader) => {
     if (!sourcePath && !loader) {
       const r = findLoader(node);
@@ -297,10 +361,19 @@ function addSaveButtons(node, entry, sourcePath, variant) {
     }
     const base = loader ? loaderBody(loader) : {};
     if (sourcePath) { base.mode = "single"; base.path = ""; base.image = ""; base.folder = ""; }
+    let saveDir = String(wv("save_dir", SAVE_DIR_LOAD));
+    let customFolder = String(wv("custom_folder", ""));
+    let prefix = wv("filename_prefix", DEFAULT_PREFIX);
+    if (saveAs && /[\\/]/.test(String(saveAs))) {
+      const m = legacySaveSettings("", String(saveAs));
+      saveDir = m.saveDir; customFolder = m.customFolder; prefix = m.prefix;
+    } else if (saveAs) {
+      prefix = String(saveAs);
+    }
     const body = {
       ...base,
       filename: entry.filename, subfolder: entry.subfolder || "", type: entry.type || "temp",
-      source: sourcePath, suffix: wv("suffix", "_#"), save_as: saveAs,
+      source: sourcePath, save_dir: saveDir, custom_folder: customFolder, filename_prefix: prefix,
       format: wv("format", "same as source"), quality: wv("quality", 95),
     };
     let j;
@@ -477,11 +550,41 @@ app.registerExtension({
       this.setDirtyCanvas?.(true, true);
     };
 
-    nodeType.prototype.onConnectionsChange = function (slot, type, isConnect, linkIds) {
+    nodeType.prototype.onConnectionsChange = function (_slot, _type, _isConnect, _linkIds) {
       origConnections?.apply(this, arguments);
       this._rtRefreshTarget?.();  // images link changed -> source may change
       updateSourceVisibility(this);  // linked/unlinked settles the picker immediately
+      updateSaveVisibility(this);    // settle the save_dir rows too
       this.setDirtyCanvas?.(true, true);
+    };
+
+    // old workflows saved older shapes: the legacy 7 values
+    // [auto_save, auto_send, source, suffix, save_as, format, quality] or the
+    // filename_prefix-era 6 values
+    // [auto_save, auto_send, source, filename_prefix, format, quality].
+    // Remap to the current 8 values BEFORE LiteGraph applies them, so every
+    // value lands in the right widget; modern workflows pass through untouched
+    // (migratePreviewSaveValues returns null). The by-name map (newer
+    // frontends) is migrated with the same legacy rule.
+    const origConfigureProto = nodeType.prototype.configure;
+    nodeType.prototype.configure = function (info) {
+      if (info && typeof info === "object") {
+        if (Array.isArray(info.widgets_values)) {
+          const mv = migratePreviewSaveValues(info.widgets_values);
+          if (mv) info.widgets_values = mv;
+        }
+        const named = info.widgets_values_named;
+        if (named && typeof named === "object" && named.filename_prefix == null
+            && ("suffix" in named || "save_as" in named)) {
+          const { saveDir, customFolder, prefix } = legacySaveSettings(named.suffix ?? "", named.save_as ?? "");
+          if (named.save_dir == null) named.save_dir = saveDir;
+          if (named.custom_folder == null) named.custom_folder = customFolder;
+          named.filename_prefix = prefix;
+          delete named.suffix;
+          delete named.save_as;
+        }
+      }
+      return origConfigureProto?.apply(this, arguments);
     };
 
     // reloading a workflow restores the auto_save/auto_send values: refresh the live
@@ -495,16 +598,44 @@ app.registerExtension({
       return r;
     };
 
+    // the read-only from/to target line: canvas-drawn above the title bar (no
+    // schema or widget impact), middle-ellipsized; the full paths live in
+    // node.tooltip. The from: line only exists for save_dir = "load image
+    // folder" (n._rtFrom = null in the other modes: the to: line moves up).
+    // On a fetch error the error text takes the to: line (in red).
+    const drawTargetLine = (n, ctx) => {
+      if (!ctx || n.flags?.collapsed) return;
+      const hasFrom = n._rtFrom != null;
+      if (!hasFrom && !n._rtTarget) return;
+      const titleH = (typeof window !== "undefined" && window.LiteGraph?.NODE_TITLE_HEIGHT) || 30;
+      ctx.save();
+      ctx.font = `12px ${MM_THEME.fontSans}`;
+      ctx.textBaseline = "alphabetic";
+      let row = 0;
+      if (hasFrom) {
+        ctx.fillStyle = MM_THEME.label;
+        ctx.fillText("from: " + shortenMiddle(n._rtFrom), 8, -(titleH + 14));
+        row = 14;
+      }
+      if (n._rtTarget) {
+        ctx.fillStyle = n._rtTargetError ? MM_THEME.accent : MM_THEME.label;
+        ctx.fillText("to: " + shortenMiddle(n._rtTarget), 8, -(titleH + row + 14));
+      }
+      ctx.restore();
+    };
+
     // graph changes (loader added/removed/renamed, links, values) surface on the
     // next draw: re-check the source picker at most every 500 ms, toggling only
     // on actual change so this never feeds back into a redraw loop
     const origDrawFg = nodeType.prototype.onDrawForeground;
     nodeType.prototype.onDrawForeground = function (...args) {
       const r = origDrawFg?.apply(this, args);
+      drawTargetLine(this, args?.[0]);
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       if (now - (this._mmSourceCheckAt ?? 0) >= 500) {
         this._mmSourceCheckAt = now;
         updateSourceVisibility(this);
+        updateSaveVisibility(this);
       }
       return r;
     };
@@ -775,7 +906,7 @@ app.registerExtension({
           if (cleanPath(pw.value) === "") return;
           node.imgs = undefined;
           if (node.images) node.images = undefined;
-          try { app.nodeOutputs && delete app.nodeOutputs[String(node.id)]; } catch (_) { /* ignore */ }
+          try { app.nodeOutputs && delete app.nodeOutputs[String(node.id)]; } catch { /* ignore */ }
         };
         const pcb = pw.callback;
         pw.callback = function () {
@@ -947,8 +1078,49 @@ app.registerExtension({
       node._mmSourceWidget = srcW;
       node._mmSourceShown = false;
     }
-    // target preview updates when suffix/save_as/format change
-    for (const name of ["suffix", "save_as", "format", "source"]) {
+    // "choose folder" for the custom_folder field (visible only for
+    // save_dir = "custom folder"): one click = OS folder dialog on the
+    // ComfyUI computer; the pick is written to custom_folder. A remote
+    // browser (local === false) gets an error toast (no browser fallback).
+    const cfw = node.widgets?.find((w) => w.name === "custom_folder");
+    if (cfw) {
+      const cfBtn = node.addWidget("button", "choose folder", null, () => {});
+      cfBtn.serialize = false;
+      cfBtn.options = { ...(cfBtn.options || {}), serialize: false };
+      cfBtn.tooltip = "Pick the custom save folder (OS dialog on the ComfyUI computer)";
+      const ci = node.widgets.indexOf(cfBtn);
+      if (ci !== -1) node.widgets.splice(ci, 1);
+      const fi = node.widgets.indexOf(cfw);
+      if (fi !== -1) node.widgets.splice(fi + 1, 0, cfBtn);
+      else node.widgets.push(cfBtn);
+      cfBtn.callback = async () => {
+        let d;
+        try {
+          d = await (await api.fetchApi("/mm/image/dialog", {
+            method: "POST",
+            body: JSON.stringify({ mode: "folder", path: String(cfw.value ?? "") }),
+          })).json();
+        } catch (e) {
+          d = { ok: false, error: String(e) };
+        }
+        if (!d?.ok) {
+          if (d?.local === false) toast("error", "Choose folder", "folder dialogs only work from a browser on the ComfyUI computer");
+          else toast("error", "Choose folder", d?.error || "failed");
+          return;
+        }
+        if (!d.path) return;  // dialog cancelled: nothing changes
+        cfw.value = d.path;
+        cfw.callback?.(d.path);   // wrapped below: target refresh
+        node.graph?.change?.();
+        if (typeof d.count === "number") {
+          toast(d.count > 0 ? "info" : "warn", "Folder selected", `${d.count} image${d.count === 1 ? "" : "s"} in folder`);
+        }
+        node.setDirtyCanvas?.(true, true);
+      };
+      node._mmChooseFolderBtn = cfBtn;
+    }
+    // target preview + widget visibility update when these change
+    for (const name of ["filename_prefix", "custom_folder", "format", "source", "save_dir"]) {
       const w = node.widgets?.find((x) => x.name === name);
       if (!w) continue;
       const cb = w.callback;
@@ -956,8 +1128,9 @@ app.registerExtension({
         cb?.(...a);
         if (name === "source") {
           node._rtNote = "";  // the run's note is outdated now
-          updateSourceVisibility(node);
         }
+        updateSourceVisibility(node);
+        updateSaveVisibility(node);
         node._rtRefreshTarget?.();
       };
     }
@@ -968,6 +1141,7 @@ app.registerExtension({
       w.callback = (...a) => {
         const r = cb?.(...a);
         applyAutoState(node);
+        updateSourceVisibility(node);   // auto_send keeps the picker visible
         if (name === "auto_send" && w.value === true) {
           // several loaders: let the user pick once, so the auto-send has a target
           const rl = findLoader(node);
@@ -978,5 +1152,6 @@ app.registerExtension({
     }
     node._rtRefreshTarget?.();
     updateSourceVisibility(node);   // initial settle (guarded no-op without a combo)
+    updateSaveVisibility(node);     // initial settle of the custom_folder rows
   },
 });

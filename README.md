@@ -13,7 +13,7 @@ The basics ComfyUI is missing. Load from anywhere, save next to the source, send
 ## Nodes
 
 - **Load Image MM**: any file or a whole folder, with its real path.
-- **Preview & Save MM**: compare with the source, save next to it, **send** it back to the loader.
+- **Preview & Save MM**: compare with the source, choose where saves land (`save dir`: next to the source, the output folder or a custom folder), name them (`filename prefix`), **send** them back to the loader.
 - **Upscale Crop MM**: resize and crop to any format.
 - **LLM Multitool MM**: prompts and captions from any local or remote LLM.
 - **Free GPU**: one click in the top bar unloads all models.

@@ -22,7 +22,13 @@ knowledge goes stale.
     image load/save core (`load_image_file`, `save_tensor`, `png_text_chunks`,
     `view_entry`, `preview_view_entry`).
   - `paths.py` — origin lookup for uploads, unified target resolution
-    (`next_target`, `resolve_targets`, `resolve_save_target`), folder batch
+    (`next_target`, `resolve_targets`, `resolve_save_target` sharing
+    `resolve_save_folder` (the save_dir folder: load image folder / output
+    folder / custom folder, the `SAVE_DIR_*` constants) + `prefix_target_base`
+    (the filename_prefix grammar (`%source%`, `#`) — ALWAYS relative to that
+    folder: absolute prefixes and `..` escapes are refused), plus
+    `legacy_save_settings` mapping old suffix/save_as pairs onto
+    (save_dir, custom_folder, prefix)), folder batch
     picking (`resolve_folder_image`, `list_folder_images`), last-dialog folder
     memory: `load_last_dir(mode)` / `save_last_dir(path, mode)` keep one
     `{"open", "save", "folder"}` dict per dialog mode in
@@ -39,8 +45,15 @@ knowledge goes stale.
     combo (single/folder), 1-click OS dialogs ("choose file" / "choose folder"
     buttons, browser upload only as a remote-browser fallback), thumbnail
     refresh, `sizeLoaderNode` (never crushes the loader height), save buttons,
-    smart `auto_send` (multi-loader picker + folder-mode safeguard), loader
-    resolution.
+    the canvas-drawn read-only `from:`/`to:` target line of Preview & Save MM
+    (above the title, full paths in `node.tooltip`; `from:` only for
+    save_dir = "load image folder"), save_dir visibility rules
+    (`updateSaveVisibility`: custom_folder + its "choose folder" button only
+    for "custom folder"; the source picker also hides away from the loader's
+    folder unless `auto_send` is on), the migration of old 7-value /
+    6-value workflows to the 8-value shape in the `configure` override (via
+    `lib/mm_prefix.mjs`, before the values are applied), smart `auto_send`
+    (multi-loader picker + folder-mode safeguard), loader resolution.
   - `mm_upscale_crop.js` / `mm_llm_multitool.js` / `mm_free_gpu.js` — the other
     nodes + the action-bar GPU button.
   - `mm_logo.js` — the ONE place that attaches the titlebar logo to every `MM*`
@@ -50,10 +63,20 @@ knowledge goes stale.
   - `lib/mm_ui.mjs` — shared frontend helpers: `MIN_PREVIEW_HEIGHT` (`220`, matching ComfyUI core `LoadImage` / `PreviewImage`), `MM_THEME`, `viewUrl/viewBlob/loadImage` (the single `/view` URL builder), `toast`, `debounce`, `setWidgetObjVisible` (works for schema widgets AND runtime buttons; `setWidgetVisible` finds by name and delegates to it), `setWidgetDim`, `fitNodeSize`, `attachMMLogo`.
   - `lib/comparer.mjs` — the compare slider widget for Preview & Save MM
     (rgthree-derived, MIT). `.mjs` so ComfyUI does not load it as an extension.
+  - `lib/mm_prefix.mjs` — pure save-target helpers (zero ComfyUI imports):
+    `cleanStr` (mirror of `py` `_clean`), `SAVE_DIR_*` constants,
+    `legacySaveSettings` (suffix/save_as → save_dir + custom_folder + prefix,
+    mirror of `py` `legacy_save_settings`), `migratePreviewSaveValues` (old
+    7-value and 6-value `widgets_values` → the current 8 values),
+    `shortenMiddle` (middle-ellipsis for the target line), `DEFAULT_PREFIX`.
+    Unit-tested under `tests/js/` (`node --test`).
 - `tests/` — `test_mm_nodepack.py`, `test_upscale_crop.py`, `test_llm_multitool.py`
   plus `conftest_helpers.py` (`FolderPathsStub` fakes `folder_paths` with real
-  directories). Unit tests must run without a ComfyUI runtime (pure helpers)
-  or skip cleanly when `comfy_api` is missing. `live_debug_comfyui.py` is the
+  directories), and `tests/js/*.mjs` — pure JS unit tests for the frontend
+  helpers (run with `node --test tests/js/*.mjs`, e.g. the filename_prefix
+  workflow migration in `web/lib/mm_prefix.mjs`). Unit tests must run without
+  a ComfyUI runtime (pure helpers) or skip cleanly when `comfy_api` is
+  missing. `live_debug_comfyui.py` is the
   headless E2E suite (own ComfyUI CPU instance + Playwright, run standalone,
   not part of `pytest`).
 - `assets/logo.svg`, `example_workflows/`, `README.md`.
@@ -73,18 +96,38 @@ knowledge goes stale.
   empty/unknown `image` → error). `hidden: unique_id, prompt` feed the
   wireless source lookup and `_LAST_RESOLVED` (subgraph-prefixed IDs like
   `12:5` fall back to the bare ID).
-- **`MMPreviewSave` ("Preview & Save MM")** — input `images` (IMAGE);
-  `auto_save` (every run saves all), `auto_send` (saves `#` into the loader
-  after each run — but never into an ambiguous one: several loaders → skip +
-  toast "pick one in source", loader in folder mode → skip + toast),
-  `source` (`auto` or `#nodeId`), `suffix` (`#` = next free number), `save_as`
-  (auto save only), `format`, `quality`. No `embed_workflow` widget: PNG
-  outputs **always** carry the embedded ComfyUI workflow metadata
-  (`png_metadata(prompt, extra_pnginfo)`). Output `saved_paths`. UI sends
-  `b_images`/`a_images` (never `images`, so the core preview does not paint
-  over the comparer), `source`, `saved`, `source_id`, `note`. Saves never
-  overwrite; with no loader the target falls back to `ComfyUI/output/
-  preview_#.png` (or `save_as`).
+- **`MMPreviewSave` ("Preview & Save MM")** — inputs in order: `images`
+  (IMAGE), `auto_save` (every run saves all), `auto_send` (saves the next
+  free name into the loader after each run — but never into an ambiguous
+  one: several loaders → skip + toast "pick one in source", loader in folder
+  mode → skip + toast), `save_dir` (Combo `load image folder` /
+  `output folder` / `custom folder`, default `load image folder`) — WHERE a
+  save lands: the loader source's folder (uploads: next to the original; no
+  loader → `ComfyUI/output`), the output folder, or `custom_folder`
+  (absolute path, or relative = inside the output dir, created if missing;
+  empty/missing/escaping → error, never a silent fallback), `source`
+  (`auto` or `#nodeId`), `custom_folder` (default `""`), `filename_prefix`
+  (default `%source%_#`) — WHAT it is called, ALWAYS relative to the
+  save_dir folder: `%source%` = source file stem (`preview` with no loader),
+  `#` = next free number (no `#` + file exists → `_2, _3, …`), name +
+  optional subfolders (`render`, `v2/render`); absolute prefixes and `..`
+  escapes are refused (the folder is set with save_dir), a trailing image
+  extension wins over `format`; `format`, `quality`. Nothing else decides
+  the location — the **save as…** OS dialog is the one-off exception (its
+  absolute pick becomes custom folder + file name for that single save).
+  Frontend visibility: `custom_folder` + its runtime "choose folder" button
+  only for `custom folder`; the `source` picker shows for the existing
+  several-loaders/pinned rule AND (save_dir = `load image folder` OR
+  auto_send on). A read-only `from:`/`to:` target line is canvas-drawn above
+  the title (never serialized; `from:` only for `load image folder`, errors
+  in red on the `to:` line); old 7-value (suffix/save_as) and 6-value
+  `widgets_values` workflows are migrated on load. No `embed_workflow`
+  widget: PNG outputs **always** carry the embedded ComfyUI workflow
+  metadata (`png_metadata(prompt, extra_pnginfo)`). Output `saved_paths`.
+  UI sends `b_images`/`a_images` (never `images`, so the core preview does
+  not paint over the comparer), `source`, `saved`, `source_id`, `note`.
+  Saves never overwrite; with no loader the target falls back to
+  `ComfyUI/output/preview_#.png`.
 - **`MMUpscaleCrop` ("Upscale Crop MM")** - image-only upscale (percent/
   factor/shortest/longest/megapixels/custom box) + exact crop: input `image`,
   outputs `image`, `width`, `height`, `info`. `method` defaults to `lanczos`
@@ -103,11 +146,11 @@ knowledge goes stale.
 
 | Route | Payload (key fields) | Result |
 |---|---|---|
-| `POST /mm/image/target` | loader body (`mode/path/image/folder/batch_mode/index`) + `suffix`, `save_as`, `format` | next free save target for the loader's current source |
+| `POST /mm/image/target` | loader body (`mode/path/image/folder/batch_mode/index`) + `save_dir`, `custom_folder`, `filename_prefix` (legacy `suffix`/`save_as` keys are mapped via `legacy_save_settings`), `format` | next free save target + the resolved `source` (empty without a loader: target in the output dir) + `note` (`"no loader → output folder"`, else `""`) |
 | `POST /mm/image/dialog` | `mode` (`open`/`save`/`folder`), `path` (start hint), `name` (suggested) | OS dialog on the ComfyUI computer; `{"ok", "path", "view", "count"?}`; `{"ok": false, "local": false}` for remote browsers |
 | `POST /mm/image/resolve` | `image` (upload name) | absolute path + origin of an upload in `output/` (+ `candidates`) |
 | `POST /mm/image/preview` | loader body | live `/view` entry of the loader's current file (+ `path`) |
-| `POST /mm/image/save` | preview entry (`type/filename/subfolder`) + `source?`, `suffix`, `save_as`, `format`, `quality` | saves next to the source, or to `save_as` / `output/preview_#.png` when the graph has no loader |
+| `POST /mm/image/save` | preview entry (`type/filename/subfolder`) + `source?`, `save_dir`, `custom_folder`, `filename_prefix` (legacy `suffix`/`save_as` keys are mapped via `legacy_save_settings`), `format`, `quality` | saves to the save_dir folder per the prefix, or to `output/preview_#.png` when the graph has no loader |
 | `POST /mm/upscale/preview` | `node_id` + node settings | live size/crop numbers for the preview panel |
 | `POST /mm/llm/unload` | `api_url`, `backend`, `api_key_env` | stops the own local server / frees the API model |
 
@@ -170,9 +213,15 @@ knowledge goes stale.
   `"D:\\dir\\"` makes `GetOpenFileNameW`/`GetSaveFileNameW` fail with
   `FNERR_INVALIDFILENAME`.
 - **`/mm/image/save` without a loader**: `source` may be empty (txt2img
-  preview) — resolve via `resolve_source_like`, else `resolve_save_target("",
-  ...)` (absolute `save_as` as-is, else `output/preview_#.png`). Never fall
-  back to a hardcoded `output/preview.png` (404 on every save).
+  preview) — resolve via `resolve_source_like`, else
+  `resolve_save_target("", ..., save_dir=..., custom_folder=...)` (the
+  save_dir folder; `"load image folder"` without a source = the output dir,
+  default `preview_#.png`). Never fall back to a hardcoded `output/preview.png`
+  (404 on every save); never fall back from a missing custom folder (error).
+- **`/mm/image/target` without a loader**: still answers 200 — `source: ""`
+  plus the output-dir target, `note: "no loader → output folder"` (the
+  frontend target line shows "no loader"); only an existing-but-missing
+  source file is a 404.
 - **`/mm/image/dialog` thumbnails** use `preview_view_entry` (files outside
   `input/`/`output/` get a cached temp-folder thumbnail), not `view_entry`.
 - **Route registration** logs through
@@ -183,14 +232,20 @@ knowledge goes stale.
 ## Verification (run all before calling a change done)
 
 ```powershell
-# 1. syntax check all 7 JS/MJS files
-node --input-type=module --check web/mm_nodepack.js
-node --input-type=module --check web/mm_logo.js
-node --input-type=module --check web/mm_upscale_crop.js
-node --input-type=module --check web/mm_llm_multitool.js
-node --input-type=module --check web/mm_free_gpu.js
-node --input-type=module --check web/lib/mm_ui.mjs
-node --input-type=module --check web/lib/comparer.mjs
+# 1. syntax check all 10 web JS/MJS files + the pure JS unit tests
+# (plain `node --check`: Node >= 22 auto-detects ESM syntax; the old
+#  `--input-type=module --check` combo is rejected by Node >= 25)
+node --check web/mm_nodepack.js
+node --check web/mm_logo.js
+node --check web/mm_upscale_crop.js
+node --check web/mm_llm_multitool.js
+node --check web/mm_free_gpu.js
+node --check web/lib/mm_ui.mjs
+node --check web/lib/comparer.mjs
+node --check web/lib/mm_prefix.mjs
+node --check web/lib/mm_race.mjs
+node --check web/lib/mm_source.mjs
+node --test tests/js/*.mjs
 
 # 2. full test suite (CPU only)
 $env:CUDA_VISIBLE_DEVICES='-1'

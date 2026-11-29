@@ -7,20 +7,19 @@ Routes (/mm/image/*, all answering {"ok": ...} JSON):
   /mm/image/dialog  – OS open/save/folder dialog on the ComfyUI computer
   /mm/image/resolve – picker/upload name -> absolute path (+ origin of an upload)
   /mm/image/preview – live /view entry of the loader's current file
-  /mm/image/save    – save a preview image next to its source (never overwrites)
+  /mm/image/save    – save a preview image per its save_dir (never overwrites)
 """
 import asyncio
 import logging
 import os
 
+from comfy_api.latest import io, ui
 from PIL import PngImagePlugin
 
-from comfy_api.latest import io, ui
-
 from .common import (
+    _FMT_EXT,
     CATEGORY,
     IMAGE_EXTS,
-    _FMT_EXT,
     AccessDeniedError,
     _clean,
     _is_within,
@@ -30,17 +29,20 @@ from .common import (
     json_error,
     list_folder_images,
     load_image_file,
-    policy_active,
     png_metadata,
     png_text_chunks,
+    policy_active,
     preview_view_entry,
     save_tensor,
     write_roots,
 )
 from .dialog import dialog_available, file_dialog
 from .paths import (
+    SAVE_DIR_LOAD,
+    SAVE_DIRS,
     NoSourceError,
     find_origin_files,
+    legacy_save_settings,
     load_last_dir,
     next_target,
     pick_position,
@@ -64,7 +66,7 @@ def _input_images() -> list:
         d = fp.get_input_directory()
         files = [f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))]
         return sorted(fp.filter_files_content_types(files, ["image"]))
-    except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests)
+    except Exception:
         return []
 
 
@@ -269,13 +271,13 @@ class MMLoadImage(io.ComfyNode):
             try:
                 p, pos, count = resolve_folder_image(folder, bool(batch_mode), int(index))
                 return f"{p}|{os.path.getmtime(p)}|{pos}/{count}"
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return f"folder:{folder}|{batch_mode}|{index}"
         p = _clean(path)
         if not p:
             try:
                 p = get_folder_paths().get_annotated_filepath(image)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 p = image
         try:
             return f"{p}|{os.path.getmtime(p)}"
@@ -318,7 +320,7 @@ class MMLoadImage(io.ComfyNode):
             return "no image selected: use 'choose file' or enter a file path"
         try:
             fp = get_folder_paths().get_annotated_filepath(img)
-        except Exception:  # noqa: BLE001 – no ComfyUI runtime (unit tests)
+        except Exception:
             return True
         if not os.path.isfile(os.path.abspath(fp)):
             return f"image not found: {os.path.abspath(fp)} – use 'choose file' or enter a file path"
@@ -380,8 +382,8 @@ class MMPreviewSave(io.ComfyNode):
             category=CATEGORY,
             is_output_node=True,
             description="See the results, compare them with the source image and save the one you keep. "
-                        "Saves go next to the source image (or to the output folder for uploads), "
-                        "never overwriting an existing file.",
+                        "Where a save lands is set with save_dir (the loader's source folder, the output "
+                        "folder or a custom folder); the filename_prefix only names it. Saves never overwrite.",
             search_aliases=ALIASES + ["mm preview", "mm save", "preview save mm", "preview image mm", "save image mm", "compare"],
             inputs=[
                 io.Image.Input("images"),
@@ -391,13 +393,22 @@ class MMPreviewSave(io.ComfyNode):
                                  tooltip="After every run, saves the result and sends it to Load Image MM. "
                                          "Next run edits it. "
                                          "Skipped (toast) with several loaders or folder mode."),
+                io.Combo.Input("save_dir", options=["load image folder", "output folder", "custom folder"],
+                               default="load image folder",
+                               tooltip="Where saves land: the loader's source folder, ComfyUI's output folder, "
+                                       "or the custom folder. The filename_prefix only names the file inside it"),
                 io.String.Input("source", default="auto",
-                                tooltip="Shown only when several Load Image MM nodes could be the source. "
-                                        "auto = upstream or the only loader; #id = pin one, e.g. #12"),
-                io.String.Input("suffix", default="_#",
-                                tooltip="Added to the source name. # = next free number (name_1, name_2 …)"),
-                io.String.Input("save_as", default="",
-                                tooltip="Auto save only: empty = next to the source with the suffix, or a name or full path"),
+                                tooltip="Shown only when several Load Image MM nodes could be the source, or when "
+                                        "auto_send is on. auto = upstream or the only loader; #id = pin one, e.g. #12"),
+                io.String.Input("custom_folder", default="",
+                                tooltip="Only used with save_dir = 'custom folder': absolute folder path, or a "
+                                        "relative folder inside the output dir (created when missing)"),
+                io.String.Input("filename_prefix", default="%source%_#",
+                                tooltip="Name for saves, relative to the save_dir folder: %source% = source name "
+                                        "(preview without a loader), # = next free number (name_1, name_2 …), "
+                                        "optional subfolders (render, v2/render). Absolute paths and .. escapes "
+                                        "are refused; the folder is set with save_dir. "
+                                        "An image extension in the prefix wins over the format; saves never overwrite."),
                 io.Combo.Input("format", options=FORMATS, default="same as source"),
                 io.Int.Input("quality", default=95, min=1, max=100, tooltip="Quality for JPEG and WebP saves"),
             ],
@@ -408,8 +419,9 @@ class MMPreviewSave(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, images, auto_save=False, source="auto", suffix="_#", save_as="",
-                format="same as source", quality=95, auto_send=False):
+    def execute(cls, images, auto_save=False, auto_send=False, save_dir="load image folder",
+                source="auto", custom_folder="", filename_prefix="%source%_#",
+                format="same as source", quality=95):
         # auto_send is done by the browser after the run (same path as the "send to loader" button)
         if images is None or len(images) == 0:
             raise ValueError("no images to preview")
@@ -425,7 +437,9 @@ class MMPreviewSave(io.ComfyNode):
                 note = str(e)
         paths = []
         if auto_save:
-            targets = resolve_targets(images, sync, suffix, save_as, format)
+            # sync["name"] is always the file stem of sync["path"], so the path string is enough
+            targets = resolve_targets(images, (sync or {}).get("path"), filename_prefix, format,
+                                      save_dir=save_dir, custom_folder=custom_folder)
             paths = _save_batch(images, targets, format, quality,
                                 cls.hidden.prompt, cls.hidden.extra_pnginfo)
         entries = _preview_entries(images, cls)
@@ -474,19 +488,52 @@ def _err_text(e: Exception, restricted: bool, default: str = "invalid request") 
     return str(e) if not restricted else default
 
 
+def save_settings_from_payload(data: dict) -> tuple:
+    """The (save_dir, custom_folder, filename_prefix) a route payload asks for:
+    the modern keys win (a missing save_dir = the schema default "load image
+    folder", an unknown mode is normalized to it), else the legacy suffix/save_as
+    pair is mapped onto the same three values (legacy_save_settings) so old
+    frontends (and saved requests) keep working. No save info at all means the
+    node defaults (load image folder + the default prefix)."""
+    if any(k in data for k in ("filename_prefix", "save_dir", "custom_folder")):
+        mode = str(data.get("save_dir") or "").strip()
+        if mode not in SAVE_DIRS:
+            mode = SAVE_DIR_LOAD
+        return (mode, str(data.get("custom_folder") or ""), str(data.get("filename_prefix") or ""))
+    if "suffix" in data or "save_as" in data:
+        return legacy_save_settings(str(data.get("suffix", "")), str(data.get("save_as", "")))
+    return (SAVE_DIR_LOAD, "", "")
+
+
 def handle_target(data: dict, restricted: bool = False):
-    """/mm/image/target: next free save target for the loader's current source.
+    """/mm/image/target: next free save target for the loader's current source
+    – or, without a loader in the graph, for a source-less save (ComfyUI output
+    dir, %source% = "preview"). The save location comes from the payload's
+    save_dir (load image folder / output folder / custom folder; the legacy
+    suffix/save_as keys are mapped onto it). The response reports the resolved
+    source path ("" = no loader), the target and a note ("no loader → output
+    folder" when the loader-less fallback applied) so the frontend can show
+    the from/to target line.
     The policy gates run with `forced=restricted`: the source is read-authorized
     and the target write-authorized before any file probe, origin scan or
     number pick."""
     try:
-        p = resolve_source_like(data, forced=restricted)
-        if not os.path.isfile(p):
+        p = ""
+        try:
+            p = resolve_source_like(data, forced=restricted)
+        except NoSourceError:
+            pass  # no loader in the graph: answer with the output-dir target
+        if p and not os.path.isfile(p):
             return 404, {"ok": False, "error": "file not found"}
-        target = next_target(p, str(data.get("suffix", "_#")), str(data.get("save_as", "")),
-                             str(data.get("format", "same as source")), forced=restricted)
-        return 200, {"ok": True, "target": target}
-    except Exception as e:  # noqa: BLE001
+        mode, custom, prefix = save_settings_from_payload(data)
+        fmt = str(data.get("format", "same as source"))
+        if p:
+            target = next_target(p, prefix, fmt, forced=restricted, save_dir=mode, custom_folder=custom)
+        else:
+            target = resolve_save_target("", prefix, fmt, forced=restricted, save_dir=mode, custom_folder=custom)
+        note = "no loader → output folder" if not p and mode == SAVE_DIR_LOAD else ""
+        return 200, {"ok": True, "target": target, "source": p, "note": note}
+    except Exception as e:
         if isinstance(e, (NoSourceError, AccessDeniedError)):
             return (403 if isinstance(e, AccessDeniedError) else 400), {"ok": False, "error": str(e)}
         return 400, {"ok": False, "error": _err_text(e, restricted)}
@@ -507,7 +554,7 @@ def handle_resolve(data: dict, restricted: bool = False):
         if os.path.commonpath([inp, p]) == inp:
             return 200, {"ok": True, "file": p, "upload": True}
         return 200, {"ok": True, "path": p, "file": p}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if isinstance(e, AccessDeniedError):
             return 403, {"ok": False, "error": str(e)}
         return 400, {"ok": False, "error": _err_text(e, restricted)}
@@ -526,14 +573,16 @@ def handle_preview(data: dict, restricted: bool = False):
             return 404, {"ok": False, "error": "file not previewable (outside the allowed folders)" if restricted
                                 else "file not previewable (outside output/input or unreadable)"}
         return 200, {"ok": True, "view": entry, "path": p}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if isinstance(e, AccessDeniedError):
             return 403, {"ok": False, "error": str(e)}
         return 400, {"ok": False, "error": _err_text(e, restricted)}
 
 
 def handle_save(data: dict, restricted: bool = False):
-    """/mm/image/save: save a preview image next to its source (never overwrites)."""
+    """/mm/image/save: save a preview image to the payload's save_dir folder
+    (load image folder / output folder / custom folder; the legacy
+    suffix/save_as keys are mapped onto it) (never overwrites)."""
     try:
         t = str(data.get("type", ""))
         if t not in ("temp", "output"):
@@ -562,6 +611,7 @@ def handle_save(data: dict, restricted: bool = False):
                 src = resolve_source_like(data, forced=restricted)
             except NoSourceError:
                 src = ""
+        mode, custom, prefix = save_settings_from_payload(data)
         if src:
             # a source the loader does not know is a 404, not a silent fallback;
             # the payload's source field is authorized before any probe
@@ -569,13 +619,12 @@ def handle_save(data: dict, restricted: bool = False):
             authorize(src, "read", forced=restricted)
             if not os.path.isfile(src):
                 return 404, {"ok": False, "error": "source not found"}
-            target = next_target(src, str(data.get("suffix", "_#")), str(data.get("save_as", "")), fmt,
-                                 forced=restricted)
+            target = next_target(src, prefix, fmt, forced=restricted, save_dir=mode, custom_folder=custom)
         else:
-            # no loader in the graph (e.g. txt2img preview): save_as as-is
-            # (absolute) or the output dir (preview_#.png) – never overwrites
-            target = resolve_save_target("", str(data.get("suffix", "_#")), str(data.get("save_as", "")), fmt,
-                                         forced=restricted)
+            # no loader in the graph (e.g. txt2img preview): the save_dir folder
+            # is the output dir for "load image folder", the prefix is relative
+            # to it (default preview_#.png) – never overwrites
+            target = resolve_save_target("", prefix, fmt, forced=restricted, save_dir=mode, custom_folder=custom)
         if os.path.splitext(target)[1].lower() not in IMAGE_EXTS:
             return 400, {"ok": False, "error": "target extension not allowed"}
         # same load/save core as the nodes (no divergent PIL path); the preview's PNG
@@ -590,7 +639,7 @@ def handle_save(data: dict, restricted: bool = False):
         written = save_tensor(img[0], target, quality=int(data.get("quality", 95)),
                               pnginfo=pnginfo, roots=write_roots() if restricted else None)
         return 200, {"ok": True, "path": written}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         if isinstance(e, AccessDeniedError):
             return 403, {"ok": False, "error": str(e)}
         return 400, {"ok": False, "error": _err_text(e, restricted)}
@@ -633,12 +682,12 @@ def register_routes():
                             # preview_view_entry: folders outside input/ still get a /view
                             # thumbnail (disk I/O -> off the event loop)
                             first_view = await asyncio.to_thread(preview_view_entry, files[0]) if files else None
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             pass
                     return web.json_response({"ok": True, "path": p, "count": count, "view": first_view})
                 view = await asyncio.to_thread(preview_view_entry, p) if p and mode == "open" else None
                 return web.json_response({"ok": True, "path": p, "view": view})
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 return json_error(str(e))
 
         @PromptServer.instance.routes.post("/mm/image/resolve")
@@ -671,5 +720,5 @@ def register_routes():
             # save_tensor decodes + encodes the whole batch: keep the event loop free
             status, payload = await asyncio.to_thread(handle_save, data, _restricted(request))
             return web.json_response(payload, status=status)
-    except Exception as e:  # noqa: BLE001 - without a server (unit tests) no route
+    except Exception as e:
         logging.getLogger(__name__).warning("[MM Nodepack] routes not registered (%s): %s", type(e).__name__, e)
