@@ -30,8 +30,8 @@ _FMT_EXT = {"png": ".png", "jpg": ".jpg", "webp": ".webp"}
 
 try:
     # server deployment policy, provided by the access_policy module
-    # (shared_server() -> bool: the server is reachable by other machines /
-    # used by several principals -> the file access policy applies)
+    # (shared_server() -> bool: the operator opted in with
+    # MM_NODEPACK_SHARED_SERVER=1 -> the file access policy applies)
     from .access_policy import shared_server
 except ImportError:  # module not in place yet: private loopback behaviour
     def shared_server() -> bool:
@@ -104,13 +104,17 @@ def authorize(path: str, kind: str = "read", forced: bool = False) -> None:
     root). Enforced when the server policy is active or `forced` (a route
     handler forces it for every non-local request, even on a private server).
     Raises AccessDeniedError with a bounded message that never names the path."""
-    if not (policy_active() or forced):
+    shared = policy_active()
+    if not (shared or forced):
         return
+    # say WHY it is refused: the operator's switch, or a browser on another
+    # machine (only the ComfyUI computer's own browser may leave the roots)
+    why = " (MM_NODEPACK_SHARED_SERVER is on)" if shared else " (remote browser)"
     if kind == "write":
         if not _under_roots(path, write_roots()):
-            raise AccessDeniedError("target outside the allowed output folder")
+            raise AccessDeniedError("target outside the allowed output folder" + why)
     elif not _under_roots(path, read_roots()):
-        raise AccessDeniedError("path outside the allowed folders")
+        raise AccessDeniedError("path outside the allowed folders" + why)
 
 
 def open_verified(path: str):
@@ -271,7 +275,10 @@ def is_local_request(remote: str) -> bool:
     """True when the browser runs on the ComfyUI computer (else an OS file dialog
     would open on the wrong machine)."""
     import socket
-    if remote in ("127.0.0.1", "::1"):
+    remote = str(remote or "")
+    if remote.lower().startswith("::ffff:"):  # IPv4-mapped (dual-stack [::] listener)
+        remote = remote[7:]
+    if remote == "::1" or remote.startswith("127."):
         return True
     try:
         return remote in {ai[4][0] for ai in socket.getaddrinfo(socket.gethostname(), None)}

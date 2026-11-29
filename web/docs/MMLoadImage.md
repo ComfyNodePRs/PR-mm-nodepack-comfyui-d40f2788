@@ -26,4 +26,4 @@ Load one image, or work through a folder as a batch. Give the node a file (uploa
 
 ## Shared server
 
-On a shared server — or a remote browser session on a private one — this node reads only from the `input` and `output` folders and writes only to `output`. Opening files from the OS dialog and saving next to the source image are available to local users. The operator switches the policy on with the server's listen address (anything other than `127.0.0.1`) or the `MM_NODEPACK_SHARED_SERVER` variable.
+On a shared server — or a remote browser session on a private one — this node reads only from the `input` and `output` folders and writes only to `output`. Opening files from the OS dialog and saving next to the source image are available to local users. The operator switches the policy on with `MM_NODEPACK_SHARED_SERVER=1`; `--listen` alone does not.

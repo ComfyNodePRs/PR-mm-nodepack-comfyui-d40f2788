@@ -1055,40 +1055,32 @@ def test_access_policy_env_values(monkeypatch):
         assert shared_server() is False, f"env {v!r} must disable the policy"
 
 
-def test_access_policy_env_overrides_listen(monkeypatch):
-    _fake_cli_args(monkeypatch, "0.0.0.0")  # non-loopback listen
-    monkeypatch.setenv("MM_NODEPACK_SHARED_SERVER", "0")
-    assert shared_server() is False, "an explicit env 'off' wins over a non-loopback listen"
-    _fake_cli_args(monkeypatch, "127.0.0.1")  # loopback listen
-    monkeypatch.setenv("MM_NODEPACK_SHARED_SERVER", "1")
-    assert shared_server() is True, "an explicit env 'on' wins over a loopback listen"
-
-
-def test_access_policy_listen(monkeypatch):
+def test_access_policy_listen_alone_stays_private(monkeypatch):
+    # opt-in only: --listen 0.0.0.0 (phone/tablet access to a single-user
+    # machine) must not refuse saves next to the source image
     monkeypatch.delenv("MM_NODEPACK_SHARED_SERVER", raising=False)
+    for listen in ("0.0.0.0", "127.0.0.1,0.0.0.0", "::", "127.0.0.1", ""):
+        _fake_cli_args(monkeypatch, listen)
+        assert shared_server() is False, f"--listen {listen!r} alone must stay private"
+    # the explicit switch still turns it on, whatever the listen address
     _fake_cli_args(monkeypatch, "127.0.0.1")
-    assert shared_server() is False, "loopback listen -> private"
-    _fake_cli_args(monkeypatch, "::1")
-    assert shared_server() is False, "IPv6 loopback -> private"
-    _fake_cli_args(monkeypatch, "localhost")
-    assert shared_server() is False, "localhost -> private"
-    _fake_cli_args(monkeypatch, "0.0.0.0")
-    assert shared_server() is True, "non-loopback listen -> shared"
-    _fake_cli_args(monkeypatch, "127.0.0.1,0.0.0.0")
-    assert shared_server() is True, "any non-loopback entry of the list counts"
-    _fake_cli_args(monkeypatch, "127.0.0.1,::1")
-    assert shared_server() is False, "an all-loopback list stays private"
+    monkeypatch.setenv("MM_NODEPACK_SHARED_SERVER", "1")
+    assert shared_server() is True, "an explicit env 'on' enables the policy"
 
 
-def test_access_policy_missing_comfy(monkeypatch):
+def test_is_local_request_loopback_forms():
+    for r in ("127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "::FFFF:127.0.0.1"):
+        assert py_common.is_local_request(r) is True, r
+    for r in ("", None, "203.0.113.7", "::ffff:203.0.113.7"):
+        assert py_common.is_local_request(r) is False, r
+
+
+def test_access_policy_unset_or_unknown_is_private(monkeypatch):
     monkeypatch.delenv("MM_NODEPACK_SHARED_SERVER", raising=False)
-    # a comfy module without the cli_args submodule: the lazy import must fail
-    # back to the private behaviour instead of raising
-    monkeypatch.setitem(sys.modules, "comfy", types.ModuleType("comfy"))
-    assert shared_server() is False, "unreadable ComfyUI runtime -> private"
-    # cli_args present but without a listen attribute (and with an empty one)
-    _fake_cli_args(monkeypatch, "")
-    assert shared_server() is False, "empty --listen stays private"
+    assert shared_server() is False, "unset -> private"
+    for v in ("", "maybe", "2"):
+        monkeypatch.setenv("MM_NODEPACK_SHARED_SERVER", v)
+        assert shared_server() is False, f"env {v!r} is not an opt-in"
 
 
 # ---------------------------------------------------------------------------
@@ -1132,12 +1124,17 @@ def test_authorize_error_message_never_names_the_path(tmp_path, monkeypatch):
             msg = str(e)
         assert "SECRET_DIR" not in msg and "top-secret-file" not in msg, f"error message leaks the path: {msg!r}"
         assert "secret" not in msg.lower(), f"error message leaks the path: {msg!r}"
-        assert msg == "path outside the allowed folders"
+        assert msg == "path outside the allowed folders (MM_NODEPACK_SHARED_SERVER is on)"
         try:
             authorize(secret, "write")
             pytest.fail("authorize must refuse writes outside the output root")
         except AccessDeniedError as e:
-            assert "secret" not in str(e).lower() and str(e) == "target outside the allowed output folder"
+            assert "secret" not in str(e).lower()
+            assert str(e) == "target outside the allowed output folder (MM_NODEPACK_SHARED_SERVER is on)"
+        # a remote browser on a private server names that reason instead
+        monkeypatch.setattr(py_common, "policy_active", lambda: False)
+        with pytest.raises(AccessDeniedError, match=r"\(remote browser\)$"):
+            authorize(secret, "write", forced=True)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="case-insensitive containment is a Windows property")
