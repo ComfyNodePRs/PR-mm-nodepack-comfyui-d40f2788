@@ -2,18 +2,29 @@
 
 Runs against either:
   1. A self-contained headless CPU-only ComfyUI server (default, port 8199,
-     CUDA_VISIBLE_DEVICES=-1, zero GPU VRAM used, always loads the current
-     working-tree Python + JS without touching an active :8188 instance), OR
+     CUDA_VISIBLE_DEVICES=-1, zero GPU VRAM used, without touching an active
+     :8188 instance). The default mode spawns ComfyUI with --base-directory
+     pointing at a fresh temp dir whose custom_nodes/ contains ONLY a link
+     (Windows junction / other OS symlink) to the repo that contains this
+     script - so the suite always tests this repo's own Python + JS code,
+     even when run from a git worktree or any copy. Models, input and user
+     settings still come from the real ComfyUI installation. Other installed
+     custom nodes are intentionally not loaded (isolation).
+     --installed keeps the old behavior: spawn plain ComfyUI with its
+     installed custom_nodes (which then tests whatever pack is installed
+     there, NOT necessarily this repo).
   2. An existing ComfyUI server via --url http://127.0.0.1:8188.
 
 Usage:
   D:\\Coding\\MCP\\rags\\.venv\\Scripts\\python.exe tests/live_debug_comfyui.py
+  D:\\Coding\\MCP\\rags\\.venv\\Scripts\\python.exe tests/live_debug_comfyui.py --installed
   D:\\Coding\\MCP\\rags\\.venv\\Scripts\\python.exe tests/live_debug_comfyui.py --url http://127.0.0.1:8188
 """
 import argparse
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +40,62 @@ from _proc_guard import kill_with_parent
 
 COMFY_PYTHON = r"D:\ComfyUI_windows_portable\python_embeded\python.exe"
 COMFY_MAIN = r"D:\ComfyUI_windows_portable\ComfyUI\main.py"
+PACK_DIRNAME = "mm-nodepack-comfyui"
+
+
+def create_pack_isolation(repo):
+    """Fresh temp base dir whose only custom node is a link to `repo`.
+
+    Windows: NTFS junction (needs no admin rights); other OS: symlink.
+    ComfyUI must see the directory (with its custom_nodes/ subfolder) before
+    startup, otherwise its pre-startup scan crashes on the missing path.
+    Returns (tmpbase, link).
+    """
+    tmpbase = tempfile.mkdtemp(prefix="mm-e2e-")
+    try:
+        cndir = os.path.join(tmpbase, "custom_nodes")
+        os.makedirs(cndir)
+        link = os.path.join(cndir, PACK_DIRNAME)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(repo, link)  # (target, junction)
+        else:
+            os.symlink(repo, link, target_is_directory=True)
+    except Exception:
+        shutil.rmtree(tmpbase, ignore_errors=True)
+        raise
+    return tmpbase, link
+
+
+def cleanup_pack_isolation(tmpbase, link, repo):
+    """Remove the pack link first, then the temp base dir.
+
+    The junction/symlink is removed with os.rmdir, which deletes the reparse
+    point itself WITHOUT following it. The base is only rmtree'd after the
+    link is provably gone - rmtree on a base that still contains the link
+    would delete the real repo through it.
+    """
+    if os.path.lexists(link):
+        if os.path.islink(link):
+            os.rmdir(link)
+        elif os.name == "nt":
+            # islink() is False for NTFS junctions; os.path.isjunction() exists
+            # from Python 3.12. Without it, verify the entry resolves to the
+            # pack repo before removing it.
+            isjunction = getattr(os.path, "isjunction", None)
+            if isjunction is None or not isjunction(link):
+                if not (os.path.isdir(link) and os.path.realpath(link) == os.path.realpath(repo)):
+                    print(f"[e2e] WARNING: {link} is not the pack link; keeping {tmpbase} for inspection")
+                    return
+            os.rmdir(link)
+        else:
+            print(f"[e2e] WARNING: {link} is not a directory link; keeping {tmpbase} for inspection")
+            return
+    if os.path.lexists(link):
+        print(f"[e2e] WARNING: could not remove pack link {link}; keeping {tmpbase} for inspection")
+        return
+    shutil.rmtree(tmpbase, ignore_errors=True)
+    print(f"[e2e] temp base removed: {tmpbase}")
 
 
 def http_json(url, payload=None, timeout=15):
@@ -638,8 +705,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="", help="Existing ComfyUI URL (default: spawn headless CPU ComfyUI on port 8199)")
     ap.add_argument("--port", type=int, default=8199)
+    ap.add_argument("--installed", action="store_true",
+                    help="Spawn plain ComfyUI with its installed custom_nodes (old behavior) instead of the "
+                         "isolated temp base that links this repo's code (default). With --url nothing is spawned.")
     args = ap.parse_args()
 
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    comfy_root = os.path.dirname(COMFY_MAIN)
+    pack_base = None  # temp base dir holding the pack link (default spawn mode only)
+    pack_link = None
     proc = None
     log_f = None
     with tempfile.TemporaryDirectory(prefix="mm_live_", ignore_cleanup_errors=True) as tmpdir:
@@ -650,20 +724,32 @@ def main():
                 assert wait_server(base_url, timeout_s=10), f"Server not reachable at {base_url}"
             else:
                 base_url = f"http://127.0.0.1:{args.port}"
+                spawn = [
+                    COMFY_PYTHON, COMFY_MAIN,
+                    "--cpu", "--listen", "127.0.0.1", "--port", str(args.port),
+                    "--output-directory", os.path.join(tmpdir, "output"),
+                    "--temp-directory", os.path.join(tmpdir, "temp"),
+                    "--disable-auto-launch",
+                ]
+                if args.installed:
+                    print(f"Spawning installed ComfyUI ({COMFY_MAIN}) with its installed custom_nodes")
+                else:
+                    # Isolated base: only this repo's pack is loaded, while
+                    # models/input/user stay the real installation's, so the
+                    # suite tests exactly the code next to this script.
+                    pack_base, pack_link = create_pack_isolation(repo)
+                    spawn += [
+                        "--base-directory", pack_base,
+                        "--models-directory", os.path.join(comfy_root, "models"),
+                        "--input-directory", os.path.join(comfy_root, "input"),
+                        "--user-directory", os.path.join(comfy_root, "user"),
+                    ]
+                    print(f"[e2e] testing pack from: {repo}")
                 env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
                 log_path = os.path.join(tmpdir, "comfy_headless.log")
                 print(f"Starting headless CPU ComfyUI on {base_url} (output={tmpdir})...")
                 log_f = open(log_path, "w", encoding="utf-8")
-                proc = subprocess.Popen(
-                    [
-                        COMFY_PYTHON, COMFY_MAIN,
-                        "--cpu", "--listen", "127.0.0.1", "--port", str(args.port),
-                        "--output-dir", os.path.join(tmpdir, "output"),
-                        "--temp-directory", os.path.join(tmpdir, "temp"),
-                        "--disable-auto-launch",
-                    ],
-                    stdout=log_f, stderr=subprocess.STDOUT, env=env,
-                )
+                proc = subprocess.Popen(spawn, stdout=log_f, stderr=subprocess.STDOUT, env=env)
                 kill_with_parent(proc)  # no orphaned server if this script is killed hard
                 if not wait_server(base_url, timeout_s=90):
                     log_f.close()
@@ -684,6 +770,8 @@ def main():
                     proc.kill()
             if log_f is not None:
                 log_f.close()
+            if pack_base is not None:
+                cleanup_pack_isolation(pack_base, pack_link, repo)
 
 
 if __name__ == "__main__":
