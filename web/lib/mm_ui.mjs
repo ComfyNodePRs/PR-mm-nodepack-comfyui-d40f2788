@@ -164,8 +164,9 @@ export function setWidgetDim(widget, dimmed) {
 // ---------------------------------------------------------------------------
 // Node sizing: grow the node to fit its widgets (never shrink the width; with
 // shrinkHeight the height may also shrink back to the minimum; shrinkBy takes
-// off only the height of rows that were just hidden, so a size the user set
-// by hand survives).
+// off only the height of rows that were just hidden -- a negative shrinkBy
+// adds the height of rows that were just shown -- so a size the user set by
+// hand survives).
 // ---------------------------------------------------------------------------
 export function fitNodeSize(node, { shrinkHeight = false, shrinkBy = 0 } = {}) {
   if (!node) return;
@@ -185,7 +186,7 @@ export function fitNodeSize(node, { shrinkHeight = false, shrinkBy = 0 } = {}) {
   const min = node.computeSize?.();
   if (!min || !node.size) return;
   const w = Math.max(node.size[0], min[0]);
-  const h = shrinkHeight ? min[1] : Math.max(node.size[1] - Math.max(0, shrinkBy || 0), min[1]);
+  const h = shrinkHeight ? min[1] : Math.max(node.size[1] - (shrinkBy || 0), min[1]);
   node.setSize?.([w, h]);
   node.arrange?.();
   node.setDirtyCanvas?.(true, true);

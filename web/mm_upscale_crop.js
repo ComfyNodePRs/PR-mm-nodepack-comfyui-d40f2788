@@ -266,7 +266,16 @@ function migrateLegacyWidgets(node, info) {
     }
 }
 
-function updateVisibility(node) {
+// The node's minimum height right now (0 while it is not attached yet).
+const minHeight = (n) => (n?.graph ? n.computeSize?.()?.[1] ?? 0 : 0);
+
+// sizing: "keep" (a user change: the height moves by exactly the rows shown
+// or hidden, so a size set by hand survives), "grow" (a workflow restore:
+// the saved size stays, only grown to the minimum), "fit" (a fresh node:
+// snug to the minimum), "skip" (not attached yet: no resize at all).
+function updateVisibility(node, sizing = "keep") {
+    if (sizing === "keep" && (node._mmuConfiguring || app.configuringGraph)) sizing = "grow";
+    const minBefore = minHeight(node);
     const mode = widget(node, "target_mode")?.value;
     const method = widget(node, "method")?.value;
     const cropOn = widget(node, "crop")?.value === true;
@@ -334,7 +343,9 @@ function updateVisibility(node) {
     // resize, so for them the widget would be a second lie
     setWidgetVisible(node, "resize_condition", ABSOLUTE_MODES.includes(mode));
 
-    fitNodeSize(node, { shrinkHeight: true });
+    if (sizing === "fit") fitNodeSize(node, { shrinkHeight: true });
+    else if (sizing === "grow") fitNodeSize(node);
+    else if (sizing === "keep") fitNodeSize(node, { shrinkBy: minBefore - minHeight(node) });
 }
 
 app.registerExtension({
@@ -348,18 +359,19 @@ app.registerExtension({
             // flags the callbacks: a restored crop_position must not wipe the
             // offsets that are about to be restored right behind it
             this._mmuConfiguring = true;
+            this._mmuRestored = true;   // the saved size wins over a fresh fit
             onConfigure?.apply(this, arguments);
             migrateLegacyWidgets(this, info);
             this._mmuConfiguring = false;
             repairCombos(this);
             repairOptionals(this);
-            updateVisibility(this);
+            updateVisibility(this, "grow");
             const self = this;
             setTimeout(() => {
                 // ComfyUI appends a seed's control widget after this hook has
                 // run, so one pass here cannot see it; and the preview cache
                 // is empty until the graph has run once
-                updateVisibility(self);
+                updateVisibility(self, "grow");
                 self._mmPreviewRefresh?.();
             }, 0);
         };
@@ -424,10 +436,12 @@ app.registerExtension({
         }
 
         buildPreview(node);
-        updateVisibility(node);
+        updateVisibility(node, "skip");
         // ComfyUI appends a seed's control widget after this hook has run,
-        // so one pass here cannot see it. Catch it on the next tick.
-        setTimeout(() => updateVisibility(node), 0);
+        // so one pass here cannot see it. Catch it on the next tick -- by
+        // then the node is attached, and a workflow or paste has restored
+        // its saved size (onConfigure), which must not be fitted away.
+        setTimeout(() => updateVisibility(node, node._mmuRestored ? "grow" : "fit"), 0);
     },
 });
 // ---------------------------------------------------------------- preview
@@ -544,13 +558,23 @@ function buildPreview(node) {
         return sh + th + 28;
     }
 
+    // Resize after the panel changed (minBefore = the node's minimum height
+    // measured before the change): a node still snug at its minimum follows
+    // the panel both ways; a node the user made bigger keeps its size and
+    // only grows when the panel needs more room.
+    function refit(minBefore) {
+        const snug = node.size && node.size[1] <= minBefore + 1;
+        fitNodeSize(node, { shrinkHeight: Boolean(snug) });
+    }
+
     function draw(d) {
         last = d;
+        const minBefore = minHeight(node);
 
         if (!d.png) {
             stage.style.display = "none";
             status.textContent = describe(d) + " | connect an image for a picture";
-            fitNodeSize(node, { shrinkHeight: true });
+            refit(minBefore);
             return;
         }
         stage.style.display = "block";
@@ -580,7 +604,7 @@ function buildPreview(node) {
 
         status.style.color = d.oom ? "#ff6b6b" : (d.warning || d.ratio_warning) ? "#f5b041" : MM_THEME.dim;
         status.textContent = describe(d);
-        fitNodeSize(node, { shrinkHeight: true });
+        refit(minBefore);
     }
 
     // ---- drag the window ------------------------------------------------
@@ -677,9 +701,10 @@ function buildPreview(node) {
                 signal: abort.signal,
             })).json();
             if (!d?.ok) {
+                const minBefore = minHeight(node);
                 stage.style.display = "none";
                 status.textContent = d?.error || "no preview yet";
-                fitNodeSize(node, { shrinkHeight: true });
+                refit(minBefore);
                 return;
             }
             draw(d);
@@ -688,10 +713,11 @@ function buildPreview(node) {
                 // some frontends throw on non-2xx with a generic message;
                 // only show the detail when it carries one
                 const msg = String(err?.message ?? err);
+                const minBefore = minHeight(node);
                 status.textContent = msg.includes("There was a problem with the request")
                     ? "preview failed"
                     : "preview failed: " + msg;
-                fitNodeSize(node, { shrinkHeight: true });
+                refit(minBefore);
             }
         }
     }

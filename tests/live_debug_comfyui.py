@@ -509,6 +509,23 @@ def run_playwright_tests(base_url):
             const ser = up.serialize();
             const hasPreviewLeak = (ser.widgets_values || []).length !== up.widgets.filter(w => w.serialize !== false).length;
 
+            // MMUpscaleCrop keeps a hand-set height: a row toggled away and
+            // back, and a preview refresh, must leave it exactly as set
+            const upW = up.size[0];
+            const upUserH = Math.round(up.computeSize()[1] + 250);
+            up.setSize([upW, upUserH]);
+            const snap0 = up.widgets.find(x => x.name === 'snap').value;
+            setW(up, 'snap', !snap0);
+            await tick();
+            const upToggledH = up.size[1];
+            setW(up, 'snap', snap0);
+            await tick();
+            const upRowsH = up.size[1];
+            await up._mmPreviewRefresh?.();
+            const upPreviewH = up.size[1];
+            up.setSize([upW, up.computeSize()[1]]);
+            const upUserSize = { userH: upUserH, toggled: upToggledH, rows: upRowsH, preview: upPreviewH };
+
             // Check MMLoadImage legacy mode repair, button uniqueness & mode switching
             const ld = app.graph._nodes.find(n => (n.comfyClass || n.type) === 'MMLoadImage');
             const wVis = (w) => !!w && !w.hidden && w.type !== 'hidden';
@@ -777,7 +794,7 @@ def run_playwright_tests(base_url):
                 stateCropCustom, remembered, hasPreviewLeak,
                 ldWidgetCounts, ldDefaultVis, ldFolderVis, ldSingleVis,
                 ldDefaultState, ldFolderState, ldSingleState,
-                hWithImage, ldAfterMin, hAfterSwitch, hBackSingle, minFinal, previewDef, previewMinParity, pvUserSize,
+                hWithImage, ldAfterMin, hAfterSwitch, hBackSingle, minFinal, previewDef, previewMinParity, pvUserSize, upUserSize,
                 srcInitial, srcLinked, srcMulti, srcPinned, srcIds,
                 saveDefault, saveOutput, saveCustom, saveCustomAutoSend,
                 migrated, migratedCustom, modern, targetLine,
@@ -859,6 +876,9 @@ def run_playwright_tests(base_url):
     assert report["previewDef"]["initSize"] >= report["previewDef"]["initMin"], f"MMPreviewSave clipped on create: {report['previewDef']}"
     us = report["pvUserSize"]
     assert us["run1"] == us["userH"] and us["run2"] == us["userH"], f"MMPreviewSave lost the user's size on a run: {us}"
+    uu = report["upUserSize"]
+    assert abs(uu["toggled"] - uu["userH"]) >= 1, f"MMUpscaleCrop snap toggle changed no row: {uu}"
+    assert abs(uu["rows"] - uu["userH"]) < 1 and abs(uu["preview"] - uu["userH"]) < 1, f"MMUpscaleCrop lost the user's size: {uu}"
 
     # MMPreviewSave source picker: hidden while auto is unambiguous (one loader,
     # linked or not), shown when several loaders could be the source, and a
